@@ -6,7 +6,7 @@ import { type Story, geminiArticle, hash, templateArticle } from "./writer.ts";
 const sql = postgres(Deno.env.get("SUPABASE_DB_URL")!, { prepare: false, max: 3, idle_timeout: 20 });
 const FN_URL = `${Deno.env.get("SUPABASE_URL")}/functions/v1/newsbot`;
 const LANGS = ["uz", "en", "ru"];
-const DEFAULT_SETTINGS = { langs: ["uz"], intervalHours: 1, storiesPerPost: 1, paused: false };
+const DEFAULT_SETTINGS = { langs: ["uz"], intervalHours: 1, storiesPerPost: 1, paused: true };
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
@@ -283,7 +283,7 @@ async function handleUpdate(u: Record<string, any>) {
         on conflict (id) do update set title = excluded.title, username = excluded.username, active = true`;
       await send(
         m.from.id,
-        `✅ <b>${(m.chat.title || "Kanal").replace(/[<>&]/g, "")}</b> ulandi!\n\nHozircha: o'zbekcha, har 1 soatda 1 ta maqola. O'zgartirish uchun «Sozlamalar»ni bosing.`,
+        `✅ <b>${(m.chat.title || "Kanal").replace(/[<>&]/g, "")}</b> ulandi!\n\nPostlar hozircha o'chiq. «Sozlamalar»da tilni va vaqtni tanlang, keyin «Kanalga post yuborish»ni yoqing.`,
         { reply_markup: mainKeyboard(app, username) },
       ).catch(() => {});
     } else {
