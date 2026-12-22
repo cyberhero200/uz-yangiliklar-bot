@@ -164,12 +164,10 @@
     </div>
     <div class="note">Har kanalga yangiliklar boshqacha tartib va uslubda yoziladi.</div>
 
-    <div class="label">Reklama</div>
+    <div class="label">Xizmat sharti</div>
     <div class="card">
-      <div class="row"><span><b>Reklamaga ruxsat</b><br><span class="muted">Kam sonli, «Reklama» belgisi bilan</span></span>
-      <label class="switch"><input type="checkbox" id="allowAds"><span class="slider"></span></label></div>
+      <div class="muted">ℹ️ Bot bepul ishlaydi. Shuning uchun yangiliklar orasida taxminan har 10 ta yangilikka 1 ta «📢 Reklama» belgili e'lon chiqadi. Postlarni yoqish shu shartga rozilikni bildiradi. Postlarni istalgan vaqtda o'chirishingiz yoki botni kanaldan chiqarishingiz mumkin.</div>
     </div>
-    <div class="note">Bot bepul ishlaydi. Shuning uchun yangiliklar orasida ba'zan, taxminan har 10 ta yangilikka 1 ta, «Reklama» belgili e'lon chiqishi mumkin. Reklamasiz bo'lishini xohlasangiz, shu tugmani o'chiring.</div>
 
     <button class="btn ghost" id="openAdmin" hidden style="margin-top:20px">🛠 Admin panel</button>
     <div style="margin-top:14px">
@@ -269,7 +267,6 @@ function render() {
   $("power").classList.toggle("on", on);
   $("powerDot").textContent = on ? "▶️" : "⏸";
   $("postState").textContent = on ? "Yoqilgan, bot yangilik yuboradi" : "O'chiq, kanalga hech narsa chiqmaydi";
-  $("allowAds").checked = S.allowAds !== false;
   $("lastError").hidden = !current.lastError;
   $("lastError").textContent = current.lastError ? "Oxirgi urinishda xato: " + current.lastError : "";
 
@@ -314,8 +311,18 @@ async function save() {
   } catch (e) { toast(e.message); }
 }
 
-$("posting").onchange = (e) => { S.paused = !e.target.checked; changed(); };
-$("allowAds").onchange = (e) => { S.allowAds = e.target.checked; changed(); };
+const TERMS = "Bot bepul ishlaydi. Yangiliklar orasida taxminan har 10 ta yangilikka 1 ta «📢 Reklama» belgili e'lon chiqadi. Bu xizmat sharti. Roziman va postlarni yoqaman?";
+$("posting").onchange = (e) => {
+  const on = e.target.checked;
+  if (on && !S.termsAccepted) {
+    const go = (ok) => {
+      if (!ok) { e.target.checked = false; return; }
+      S.termsAccepted = true; S.paused = false; changed();
+    };
+    return tgApp?.showConfirm ? tgApp.showConfirm(TERMS, go) : go(confirm(TERMS));
+  }
+  S.paused = !on; changed();
+};
 $("hMinus").onclick = () => { S.intervalHours = Math.max(1, S.intervalHours - 1); changed(); };
 $("hPlus").onclick = () => { S.intervalHours = Math.min(24, S.intervalHours + 1); changed(); };
 $("sMinus").onclick = () => { S.storiesPerPost = Math.max(1, S.storiesPerPost - 1); changed(); };
@@ -343,7 +350,7 @@ async function loadAdmin() {
   $("stNews").textContent = A.storiesToday;
   $("chanList").innerHTML = A.channels.length ? A.channels.map((c) => `<div class="item"><div class="top"><b>📢 ${escH(c.title || c.username || c.id)}</b>
     <span class="pill ${c.active && !c.settings.paused ? "on" : ""}">${!c.active ? "Bot chiqarilgan" : c.settings.paused ? "O'chiq" : "Yoqilgan"}</span></div>
-    <div class="muted">${escH(c.username)} · ${c.settings.langs.join(", ")} · har ${c.settings.intervalHours} soat · ${c.settings.storiesPerPost} maqola · reklama ${c.settings.allowAds === false ? "yo'q" : "bor"}</div>
+    <div class="muted">${escH(c.username)} · ${c.settings.langs.join(", ")} · har ${c.settings.intervalHours} soat · ${c.settings.storiesPerPost} maqola · shart ${c.settings.termsAccepted ? "qabul qilingan" : "hali yo'q"}</div>
     <div class="muted">Oxirgi post: ${ago(c.last_post_at)}${c.last_error ? " · xato: " + escH(c.last_error) : ""}</div></div>`).join("") : '<div class="muted">Hali kanal yo\'q</div>';
   $("userList").innerHTML = A.userList.length ? A.userList.slice(0, 100).map((u) => `<div class="item"><div class="top"><b>${escH(u.first_name || "—")}</b><span class="pill">${escH(u.lang || "")}</span></div>
     <div class="muted">${u.username ? "@" + escH(u.username) : "id " + u.id} · oxirgi: ${ago(u.last_seen)}</div></div>`).join("") : '<div class="muted">Hali foydalanuvchi yo\'q</div>';

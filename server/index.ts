@@ -6,7 +6,7 @@ import { type Story, geminiArticle, hash, templateArticle } from "./writer.ts";
 const sql = postgres(Deno.env.get("SUPABASE_DB_URL")!, { prepare: false, max: 3, idle_timeout: 20 });
 const FN_URL = `${Deno.env.get("SUPABASE_URL")}/functions/v1/newsbot`;
 const LANGS = ["uz", "en", "ru"];
-const DEFAULT_SETTINGS = { langs: ["uz"], intervalHours: 1, storiesPerPost: 1, paused: true, allowAds: true };
+const DEFAULT_SETTINGS = { langs: ["uz"], intervalHours: 1, storiesPerPost: 1, paused: true, termsAccepted: false };
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
@@ -175,8 +175,11 @@ function cleanSettings(input: Record<string, unknown> = {}, current: Record<stri
     if (v >= 1 && v <= 3) out.storiesPerPost = v;
   }
   out.storiesPerPost = Math.min(3, Math.max(1, out.storiesPerPost || 1));
+  if (input.termsAccepted === true) out.termsAccepted = true;
   if (typeof input.paused === "boolean") out.paused = input.paused;
-  if (typeof input.allowAds === "boolean") out.allowAds = input.allowAds;
+  // Posting can only be switched on after the owner accepts the service rule (free news with a few labeled ads).
+  if (!out.termsAccepted) out.paused = true;
+  delete (out as Record<string, unknown>).allowAds;
   return out;
 }
 
@@ -259,7 +262,7 @@ async function postDue() {
         await sleep(80);
       }
       let since = (c.news_since_ad || 0) + picks.length;
-      if (s.allowAds !== false) {
+      {
         const ads = await sql`select * from newsbot.ads where active = true and (channel_ids is null or ${c.id} = any(channel_ids)) order by sent_count asc, id asc`;
         const ad = ads.find((a) => since >= a.every_n);
         if (ad) {
@@ -291,12 +294,13 @@ function mainKeyboard(app: string, username: string, admin = false) {
 }
 const START_TEXT =
   "🗞 <b>Assalomu alaykum!</b>\n\nMen kanalingizga O'zbekiston va dunyo yangiliklarini maqola ko'rinishida avtomatik yuboraman.\n\n" +
-  "1️⃣ «Kanalga qo'shish» tugmasini bosing va meni admin qiling.\n2️⃣ «Sozlamalar»da tilni va necha soatda post chiqishini tanlang.\n3️⃣ Tamom! Qolganini men qilaman.";
+  "1️⃣ «Kanalga qo'shish» tugmasini bosing va meni admin qiling.\n2️⃣ «Sozlamalar»da tilni va necha soatda post chiqishini tanlang.\n3️⃣ Tamom! Qolganini men qilaman.\n\nℹ️ Bot bepul. Yangiliklar orasida ba'zan «📢 Reklama» belgili e'lonlar chiqadi.";
 const HELP_TEXT =
   "❓ <b>Yordam</b>\n\n• Meni kanalingizga admin qilib qo'shing (faqat «Post yuborish» huquqi kerak).\n" +
   "• «Sozlamalar»da: til (O'zbekcha, English, Русский), har necha soatda post, bir vaqtda nechta maqola, vaqtincha to'xtatish.\n" +
   "• Har bir kanal o'z sozlamalariga ega, va har kanalga yangiliklar boshqacha tartibda va uslubda chiqadi.\n" +
-  "• Har bir maqola ostida manba havolasi bo'ladi.";
+  "• Har bir maqola ostida manba havolasi bo'ladi.\n" +
+  "• Bot bepul: taxminan har 10 ta yangilikka 1 ta «📢 Reklama» belgili e'lon chiqadi. Bu xizmat sharti.";
 
 function userLang(code?: string) {
   if (code?.startsWith("ru")) return "ru";
@@ -324,7 +328,7 @@ async function handleUpdate(u: Record<string, any>) {
         on conflict (id) do update set title = excluded.title, username = excluded.username, active = true`;
       await send(
         m.from.id,
-        `✅ <b>${(m.chat.title || "Kanal").replace(/[<>&]/g, "")}</b> ulandi!\n\nPostlar hozircha o'chiq. «Sozlamalar»da tilni va vaqtni tanlang, keyin «Kanalga post yuborish»ni yoqing.\n\nℹ️ Bot ba'zan «Reklama» belgisi bilan kam sonli reklama yuborishi mumkin. Buni «Sozlamalar»da o'chirib qo'yishingiz mumkin.`,
+        `✅ <b>${(m.chat.title || "Kanal").replace(/[<>&]/g, "")}</b> ulandi!\n\nPostlar hozircha o'chiq. «Sozlamalar»da tilni va vaqtni tanlang, keyin «Kanalga post yuborish»ni yoqing.\n\nℹ️ Xizmat sharti: bot bepul, yangiliklar orasida taxminan har 10 ta yangilikka 1 ta «📢 Reklama» belgili e'lon chiqadi. Postlarni yoqayotganda shu shartga rozilik berasiz.`,
         { reply_markup: mainKeyboard(app, username) },
       ).catch(() => {});
     } else {
