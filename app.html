@@ -11,9 +11,9 @@
     --card: var(--tg-theme-section-bg-color, var(--tg-theme-bg-color, #ffffff));
     --text: var(--tg-theme-text-color, #15171c);
     --hint: var(--tg-theme-hint-color, #8a8f99);
-    --accent: var(--tg-theme-button-color, #2f80ed);
-    --accent-text: var(--tg-theme-button-text-color, #ffffff);
-    --link: var(--tg-theme-accent-text-color, var(--tg-theme-link-color, #2f80ed));
+    --accent: #d0202a;
+    --accent-text: #ffffff;
+    --link: #d0202a;
     --danger: var(--tg-theme-destructive-text-color, #e5484d);
     --line: color-mix(in srgb, var(--hint) 22%, transparent);
     --soft: color-mix(in srgb, var(--accent) 12%, transparent);
@@ -25,7 +25,7 @@
   button { font: inherit; color: inherit; }
 
   .hero { display: flex; align-items: center; gap: 12px; margin: 4px 2px 16px; }
-  .logo { width: 52px; height: 52px; border-radius: 16px; object-fit: cover; flex: none; box-shadow: 0 6px 18px rgba(30, 90, 200, .25); background: var(--accent); }
+  .logo { width: 52px; height: 52px; border-radius: 16px; object-fit: cover; flex: none; box-shadow: 0 6px 18px rgba(200, 30, 40, .28); background: var(--accent); }
   .hero h1 { font-size: 20px; margin: 0; font-weight: 700; letter-spacing: -.01em; }
   .hero p { margin: 2px 0 0; color: var(--hint); font-size: 14px; }
 
@@ -90,7 +90,7 @@
 </head>
 <body>
   <div class="hero">
-    <img class="logo" src="logo.png" alt="">
+    <img class="logo" src="logo.png?v=4" alt="">
     <div>
       <h1>Xabarlar</h1>
       <p id="hello">Yuklanmoqda…</p>
