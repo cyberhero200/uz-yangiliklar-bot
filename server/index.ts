@@ -131,12 +131,28 @@ function cleanAd(a: Record<string, unknown>) {
   const ch = Array.isArray(a.channel_ids) ? (a.channel_ids as string[]).map(String).filter((x) => /^-?\d+$/.test(x)) : null;
   return { text, image_url: url(a.image_url), button_url: url(a.button_url), button_text: String(a.button_text || "").trim().slice(0, 40), every_n: every, channel_ids: ch && ch.length ? ch : null };
 }
-async function sendAd(chatId: string | number, ad: Record<string, any>) {
-  const body = `<b>📢 Reklama</b>\n\n${esc(ad.text)}`;
+async function sendAd(chatId: string | number, ad: Record<string, any>, sig = "") {
+  const body = `<b>📢 Reklama</b>\n\n${esc(ad.text)}${sig}`;
   const extra: Record<string, unknown> = {};
   if (ad.button_url) extra.reply_markup = { inline_keyboard: [[{ text: ad.button_text || "Batafsil", url: ad.button_url }]] };
   if (ad.image_url) return tg("sendPhoto", { chat_id: chatId, photo: ad.image_url, caption: body.slice(0, 1024), parse_mode: "HTML", ...extra });
   return tg("sendMessage", { chat_id: chatId, text: body, parse_mode: "HTML", link_preview_options: { is_disabled: true }, ...extra });
+}
+
+// Channel signature: the channel's own @username, read from Telegram so it follows a rename.
+async function channelSig(c: Record<string, any>) {
+  let username = c.username || "";
+  try {
+    const chat = await tg("getChat", { chat_id: c.id });
+    const fresh = chat.username ? "@" + chat.username : "";
+    if (fresh !== username || (chat.title && chat.title !== c.title)) {
+      await sql`update newsbot.channels set username = ${fresh}, title = ${chat.title || c.title || ""} where id = ${c.id}`;
+    }
+    username = fresh;
+  } catch {
+    // keep the stored one
+  }
+  return /^@[A-Za-z0-9_]{4,64}$/.test(username) ? `\n\n👉 ${username}` : "";
 }
 
 // Mini App signature check (Telegram docs: "Validating data received via the Mini App").
@@ -252,11 +268,12 @@ async function postDue() {
       picks.push(...mine);
     }
     if (!picks.length) continue;
+    const sig = await channelSig(c);
     try {
       for (const st of picks) {
         const useAi = ai && aiCalls < 30 ? ai : null;
         if (useAi) aiCalls++;
-        await send(c.id, await article(st, c.id + st.link + hourSeed, useAi));
+        await send(c.id, (await article(st, c.id + st.link + hourSeed, useAi)) + sig);
         posted.add(st.link);
         sent++;
         await sleep(80);
@@ -267,7 +284,7 @@ async function postDue() {
         const ad = ads.find((a) => since >= a.every_n);
         if (ad) {
           await sleep(80);
-          await sendAd(c.id, ad);
+          await sendAd(c.id, ad, sig);
           await sql`update newsbot.ads set sent_count = sent_count + 1 where id = ${ad.id}`;
           since = 0;
           sent++;
@@ -308,12 +325,12 @@ function userLang(code?: string) {
   return "uz";
 }
 
-async function sendSample(chatId: number, lang: string) {
+async function sendSample(chatId: number, lang: string, sig = "") {
   const list = await freshStories(lang, 10);
   if (!list.length) return send(chatId, "Hozircha yangi xabar yo'q, birozdan keyin urinib ko'ring.");
   const st = list[hash(String(Date.now())) % list.length];
   await send(chatId, "👇 Kanalingizda shunday ko'rinadi (bu faqat sizga yuborildi):");
-  await send(chatId, await article(st, String(chatId) + st.link + Date.now(), await aiConfig()));
+  await send(chatId, (await article(st, String(chatId) + st.link + Date.now(), await aiConfig())) + sig);
 }
 
 async function handleUpdate(u: Record<string, any>) {
@@ -473,7 +490,7 @@ Deno.serve(async (req) => {
     }
     if (action === "preview") {
       const s = cleanSettings({}, channel.settings);
-      await sendSample(user.id, s.langs[0]);
+      await sendSample(user.id, s.langs[0], await channelSig(channel));
       return json({ sent: 1 });
     }
     return json({ error: "unknown action" }, 404);
