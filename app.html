@@ -80,7 +80,7 @@
 
 
     <div class="card">
-      <div class="row"><span>Vaqtincha to'xtatish</span><label class="switch"><input type="checkbox" id="paused"><span class="slider"></span></label></div>
+      <div class="row"><span><b>Kanalga post yuborish</b><br><span class="status" id="postState"></span></span><label class="switch"><input type="checkbox" id="posting"><span class="slider"></span></label></div>
       <p class="status" id="lastPost"></p>
     </div>
 
@@ -129,7 +129,8 @@ function render() {
     b.onclick = () => { current = c; S = c.settings; showLast(); render(); };
     $("chlist").appendChild(b);
   }
-  $("paused").checked = !!S.paused;
+  $("posting").checked = !S.paused;
+  $("postState").textContent = S.paused ? "O'chirilgan" : "Yoqilgan";
 }
 
 function showLast() {
@@ -150,7 +151,7 @@ $("hMinus").onclick = () => { S.intervalHours = Math.max(1, S.intervalHours - 1)
 $("hPlus").onclick = () => { S.intervalHours = Math.min(24, S.intervalHours + 1); changed(); };
 $("sMinus").onclick = () => { S.storiesPerPost = Math.max(1, S.storiesPerPost - 1); changed(); };
 $("sPlus").onclick = () => { S.storiesPerPost = Math.min(3, S.storiesPerPost + 1); changed(); };
-$("paused").onchange = (e) => { S.paused = e.target.checked; changed(); };
+$("posting").onchange = (e) => { S.paused = !e.target.checked; changed(); };
 
 $("preview").onclick = async () => {
   say("Namuna tayyorlanmoqda… (20 soniyagacha)");
