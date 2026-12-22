@@ -86,6 +86,20 @@
   .skeleton { height: 70px; border-radius: 16px; background: var(--card); opacity: .6; animation: pulse 1.2s infinite; margin-bottom: 10px; }
   @keyframes pulse { 50% { opacity: .3; } }
   [hidden] { display: none !important; }
+  .list .item { padding: 12px 0; border-bottom: 1px solid var(--line); }
+  .list .item:last-child { border-bottom: 0; }
+  .item .top { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .item b { font-size: 15px; }
+  .pill { font-size: 12px; padding: 3px 8px; border-radius: 99px; background: var(--line); color: var(--hint); white-space: nowrap; }
+  .pill.on { background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok); }
+  .grid4 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  textarea, input.field { width: 100%; border: 1.5px solid var(--line); background: transparent; color: var(--text); border-radius: 12px; padding: 12px; font: inherit; font-size: 15px; }
+  textarea { min-height: 110px; resize: vertical; }
+  .field + .field, textarea + .field { margin-top: 8px; }
+  .actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+  .mini { border: 0; border-radius: 10px; padding: 8px 12px; font-size: 14px; background: var(--soft); color: var(--link); cursor: pointer; }
+  .mini.danger { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
+  .adtext { white-space: pre-wrap; font-size: 14px; margin-top: 6px; color: var(--text); }
 </style>
 </head>
 <body>
@@ -105,6 +119,7 @@
     <p>Botni kanalingizga admin qilib qo'shing. Faqat «Post yuborish» huquqi kifoya.</p>
     <button class="btn" id="addBtn" hidden>➕ Kanalga qo'shish</button>
     <button class="btn ghost" onclick="location.reload()">🔄 Qayta tekshirish</button>
+    <button class="btn ghost" id="openAdmin2" hidden onclick="showAdmin()">🛠 Admin panel</button>
   </div>
 
   <div id="app" hidden>
@@ -149,10 +164,58 @@
     </div>
     <div class="note">Har kanalga yangiliklar boshqacha tartib va uslubda yoziladi.</div>
 
-    <div style="margin-top:20px">
+    <div class="label">Reklama</div>
+    <div class="card">
+      <div class="row"><span><b>Reklamaga ruxsat</b><br><span class="muted">Kam sonli, «Reklama» belgisi bilan</span></span>
+      <label class="switch"><input type="checkbox" id="allowAds"><span class="slider"></span></label></div>
+    </div>
+    <div class="note">Bot bepul ishlaydi. Shuning uchun yangiliklar orasida ba'zan, taxminan har 10 ta yangilikka 1 ta, «Reklama» belgili e'lon chiqishi mumkin. Reklamasiz bo'lishini xohlasangiz, shu tugmani o'chiring.</div>
+
+    <button class="btn ghost" id="openAdmin" hidden style="margin-top:20px">🛠 Admin panel</button>
+    <div style="margin-top:14px">
       <button class="btn" id="preview">📰 Namunani menga yuborish</button>
       <div class="note" style="text-align:center">Namuna faqat sizning shaxsiy chatingizga keladi, kanalga emas.</div>
     </div>
+  </div>
+
+  <div id="adminView" hidden>
+    <button class="mini" id="backBtn">← Kanal sozlamalari</button>
+    <div class="label">Statistika</div>
+    <div class="grid4">
+      <div class="stat"><small>Foydalanuvchilar</small><b id="stUsers">—</b></div>
+      <div class="stat"><small>7 kunda faol</small><b id="stWeek">—</b></div>
+      <div class="stat"><small>Kanallar (yoqilgan)</small><b id="stChans">—</b></div>
+      <div class="stat"><small>24 soatda yangilik</small><b id="stNews">—</b></div>
+    </div>
+
+    <div class="label">Reklamalar</div>
+    <div class="card list" id="adList"></div>
+    <button class="btn" id="newAd" style="margin-top:10px">➕ Yangi reklama</button>
+
+    <div class="card" id="adForm" hidden style="margin-top:10px">
+      <b id="adFormTitle">Yangi reklama</b>
+      <textarea id="adText" class="field" placeholder="Reklama matni" style="margin-top:10px"></textarea>
+      <input id="adImg" class="field" placeholder="Rasm havolasi (ixtiyoriy, https://...)">
+      <input id="adBtnText" class="field" placeholder="Tugma matni (ixtiyoriy)">
+      <input id="adBtnUrl" class="field" placeholder="Tugma havolasi (ixtiyoriy, https://...)">
+      <div class="row" style="margin-top:12px">
+        <span class="muted">Har necha yangilikdan keyin</span>
+        <div class="stepper"><button id="nMinus">−</button><span id="adN">10</span><button id="nPlus">+</button></div>
+      </div>
+      <div class="muted" style="margin:12px 0 6px">Kanallar (hech biri tanlanmasa, ruxsat bergan hammasiga)</div>
+      <div class="chips" id="adChans"></div>
+      <div class="actions">
+        <button class="btn" id="adSave">Saqlash</button>
+        <button class="btn ghost" id="adCancel">Bekor qilish</button>
+      </div>
+      <div class="note">Saqlangan reklama o'chiq turadi. Avval o'zingizga namuna yuboring, keyin yoqing.</div>
+    </div>
+
+    <div class="label">Kanallar</div>
+    <div class="card list" id="chanList"></div>
+
+    <div class="label">Foydalanuvchilar</div>
+    <div class="card list" id="userList"></div>
   </div>
 
   <div class="toast" id="toast"></div>
@@ -206,6 +269,7 @@ function render() {
   $("power").classList.toggle("on", on);
   $("powerDot").textContent = on ? "▶️" : "⏸";
   $("postState").textContent = on ? "Yoqilgan, bot yangilik yuboradi" : "O'chiq, kanalga hech narsa chiqmaydi";
+  $("allowAds").checked = S.allowAds !== false;
   $("lastError").hidden = !current.lastError;
   $("lastError").textContent = current.lastError ? "Oxirgi urinishda xato: " + current.lastError : "";
 
@@ -251,6 +315,7 @@ async function save() {
 }
 
 $("posting").onchange = (e) => { S.paused = !e.target.checked; changed(); };
+$("allowAds").onchange = (e) => { S.allowAds = e.target.checked; changed(); };
 $("hMinus").onclick = () => { S.intervalHours = Math.max(1, S.intervalHours - 1); changed(); };
 $("hPlus").onclick = () => { S.intervalHours = Math.min(24, S.intervalHours + 1); changed(); };
 $("sMinus").onclick = () => { S.storiesPerPost = Math.max(1, S.storiesPerPost - 1); changed(); };
@@ -266,6 +331,88 @@ $("preview").onclick = async () => {
   btn.disabled = false; btn.textContent = "📰 Namunani menga yuborish";
 };
 
+// ---------- admin ----------
+let A = null, editing = null, adN = 10, adSel = new Set();
+const escH = (t) => String(t ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const ago = (t) => t ? fmt(new Date(t).getTime()) : "—";
+async function loadAdmin() {
+  A = await api("admin_stats");
+  $("stUsers").textContent = A.users.total;
+  $("stWeek").textContent = A.users.week;
+  $("stChans").textContent = A.channels.filter((c) => c.active).length + " (" + A.channels.filter((c) => c.active && !c.settings.paused).length + ")";
+  $("stNews").textContent = A.storiesToday;
+  $("chanList").innerHTML = A.channels.length ? A.channels.map((c) => `<div class="item"><div class="top"><b>📢 ${escH(c.title || c.username || c.id)}</b>
+    <span class="pill ${c.active && !c.settings.paused ? "on" : ""}">${!c.active ? "Bot chiqarilgan" : c.settings.paused ? "O'chiq" : "Yoqilgan"}</span></div>
+    <div class="muted">${escH(c.username)} · ${c.settings.langs.join(", ")} · har ${c.settings.intervalHours} soat · ${c.settings.storiesPerPost} maqola · reklama ${c.settings.allowAds === false ? "yo'q" : "bor"}</div>
+    <div class="muted">Oxirgi post: ${ago(c.last_post_at)}${c.last_error ? " · xato: " + escH(c.last_error) : ""}</div></div>`).join("") : '<div class="muted">Hali kanal yo\'q</div>';
+  $("userList").innerHTML = A.userList.length ? A.userList.slice(0, 100).map((u) => `<div class="item"><div class="top"><b>${escH(u.first_name || "—")}</b><span class="pill">${escH(u.lang || "")}</span></div>
+    <div class="muted">${u.username ? "@" + escH(u.username) : "id " + u.id} · oxirgi: ${ago(u.last_seen)}</div></div>`).join("") : '<div class="muted">Hali foydalanuvchi yo\'q</div>';
+  renderAds();
+}
+function renderAds() {
+  $("adList").innerHTML = A.ads.length ? "" : '<div class="muted">Hali reklama yo\'q</div>';
+  for (const ad of A.ads) {
+    const el = document.createElement("div"); el.className = "item";
+    const where = ad.channel_ids ? ad.channel_ids.length + " ta kanal" : "ruxsat bergan hamma kanal";
+    el.innerHTML = `<div class="top"><b>Reklama #${ad.id}</b><label class="switch"><input type="checkbox" ${ad.active ? "checked" : ""}><span class="slider"></span></label></div>
+      <div class="adtext">${escH(ad.text.length > 160 ? ad.text.slice(0, 160) + "…" : ad.text)}</div>
+      <div class="muted">Har ${ad.every_n} yangilikdan keyin · ${where} · ${ad.sent_count} marta yuborilgan</div>
+      <div class="actions"><button class="mini" data-a="prev">👁 Menga namuna</button><button class="mini" data-a="edit">✏️ Tahrirlash</button><button class="mini danger" data-a="del">🗑 O'chirish</button></div>`;
+    el.querySelector("input").onchange = (e) => {
+      const want = e.target.checked;
+      const go = async (ok) => {
+        if (!ok) { e.target.checked = !want; return; }
+        try { const d = await api("admin_ad_toggle", { id: ad.id, active: want }); Object.assign(ad, d.ad); toast(want ? "Reklama yoqildi" : "Reklama to'xtatildi"); haptic("ok"); }
+        catch (err) { e.target.checked = !want; toast(err.message); }
+      };
+      if (want && tgApp?.showConfirm) tgApp.showConfirm(`Reklama #${ad.id} kanallarga (${where}) har ${ad.every_n} yangilikdan keyin chiqa boshlaydi. Yoqilsinmi?`, go);
+      else go(true);
+    };
+    el.querySelector('[data-a="prev"]').onclick = async () => { try { await api("admin_ad_preview", { id: ad.id }); toast("Namuna shaxsiy chatingizga yuborildi ✓"); } catch (err) { toast(err.message); } };
+    el.querySelector('[data-a="edit"]').onclick = () => openForm(ad);
+    el.querySelector('[data-a="del"]').onclick = () => {
+      const go = async (ok) => { if (!ok) return; try { await api("admin_ad_delete", { id: ad.id }); A.ads = A.ads.filter((x) => x.id !== ad.id); renderAds(); toast("O'chirildi"); } catch (err) { toast(err.message); } };
+      tgApp?.showConfirm ? tgApp.showConfirm(`Reklama #${ad.id} o'chirilsinmi?`, go) : go(true);
+    };
+    $("adList").appendChild(el);
+  }
+}
+function openForm(ad) {
+  editing = ad || null;
+  $("adFormTitle").textContent = ad ? `Reklama #${ad.id}` : "Yangi reklama";
+  $("adText").value = ad?.text || ""; $("adImg").value = ad?.image_url || "";
+  $("adBtnText").value = ad?.button_text || ""; $("adBtnUrl").value = ad?.button_url || "";
+  adN = ad?.every_n || 10; $("adN").textContent = adN;
+  adSel = new Set(ad?.channel_ids || []);
+  $("adChans").innerHTML = "";
+  for (const c of A.channels.filter((c) => c.active)) {
+    const b = document.createElement("button");
+    b.className = "chip" + (adSel.has(c.id) ? " on" : "");
+    b.textContent = c.title || c.username || c.id;
+    b.onclick = () => { adSel.has(c.id) ? adSel.delete(c.id) : adSel.add(c.id); b.classList.toggle("on"); haptic(); };
+    $("adChans").appendChild(b);
+  }
+  $("adForm").hidden = false; $("adForm").scrollIntoView({ behavior: "smooth" });
+}
+$("newAd").onclick = () => openForm(null);
+$("adCancel").onclick = () => { $("adForm").hidden = true; };
+$("nMinus").onclick = () => { adN = Math.max(3, adN - 1); $("adN").textContent = adN; haptic(); };
+$("nPlus").onclick = () => { adN = Math.min(100, adN + 1); $("adN").textContent = adN; haptic(); };
+$("adSave").onclick = async () => {
+  try {
+    const d = await api("admin_ad_save", { ad: { id: editing?.id, text: $("adText").value, image_url: $("adImg").value, button_text: $("adBtnText").value, button_url: $("adBtnUrl").value, every_n: adN, channel_ids: [...adSel] } });
+    if (editing) Object.assign(editing, d.ad); else A.ads.unshift(d.ad);
+    $("adForm").hidden = true; renderAds(); toast("Saqlandi ✓ (o'chiq holatda)"); haptic("ok");
+  } catch (err) { toast(err.message); }
+};
+async function showAdmin() {
+  $("app").hidden = true; $("empty").hidden = true; $("adminView").hidden = false;
+  $("hello").textContent = "Admin panel";
+  try { await loadAdmin(); } catch (err) { toast(err.message); }
+}
+$("openAdmin").onclick = showAdmin;
+$("backBtn").onclick = () => { $("adminView").hidden = true; if (CH.length) $("app").hidden = false; else $("empty").hidden = false; $("hello").textContent = "Kanal sozlamalari"; };
+
 (async () => {
   if (!initData) { $("loading").hidden = true; $("hello").textContent = "Bu sahifani Telegram'dagi bot ichidan oching."; return; }
   try {
@@ -273,8 +420,11 @@ $("preview").onclick = async () => {
     LANGS = d.langs; CH = d.channels;
     $("loading").hidden = true;
     $("hello").textContent = "Salom, " + (d.me || "do'stim") + "! 👋";
+    $("openAdmin").hidden = !d.isAdmin;
+    if (d.isAdmin && location.hash === "#admin") { if (CH.length) { current = CH[0]; S = current.settings; render(); } return showAdmin(); }
     if (!CH.length) {
       $("empty").hidden = false;
+      $("openAdmin2").hidden = !d.isAdmin;
       if (d.addLink) { $("addBtn").hidden = false; $("addBtn").onclick = () => tgApp.openTelegramLink(d.addLink); }
       return;
     }

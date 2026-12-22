@@ -6,7 +6,7 @@ import { type Story, geminiArticle, hash, templateArticle } from "./writer.ts";
 const sql = postgres(Deno.env.get("SUPABASE_DB_URL")!, { prepare: false, max: 3, idle_timeout: 20 });
 const FN_URL = `${Deno.env.get("SUPABASE_URL")}/functions/v1/newsbot`;
 const LANGS = ["uz", "en", "ru"];
-const DEFAULT_SETTINGS = { langs: ["uz"], intervalHours: 1, storiesPerPost: 1, paused: true };
+const DEFAULT_SETTINGS = { langs: ["uz"], intervalHours: 1, storiesPerPost: 1, paused: true, allowAds: true };
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
@@ -112,6 +112,33 @@ async function isChannelAdmin(channelId: string, userId: number) {
   }
 }
 
+async function isAdmin(userId: number) {
+  const r = await sql`select 1 from newsbot.admins where user_id = ${userId}`;
+  return r.length > 0;
+}
+async function touchUser(u: Record<string, any> | undefined) {
+  if (!u?.id || u.is_bot) return;
+  await sql`insert into newsbot.users (id, first_name, username, lang) values (${u.id}, ${u.first_name || ""}, ${u.username || ""}, ${u.language_code || ""})
+            on conflict (id) do update set first_name = excluded.first_name, username = excluded.username, lang = excluded.lang, last_seen = now()`.catch(() => {});
+}
+
+// ---------- ads ----------
+const esc = (s = "") => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+function cleanAd(a: Record<string, unknown>) {
+  const text = String(a.text || "").trim().slice(0, 900);
+  const url = (v: unknown) => { const x = String(v || "").trim(); return /^https:\/\/[^\s]{3,300}$/.test(x) ? x : ""; };
+  const every = Math.min(100, Math.max(3, Math.round(Number(a.every_n) || 10)));
+  const ch = Array.isArray(a.channel_ids) ? (a.channel_ids as string[]).map(String).filter((x) => /^-?\d+$/.test(x)) : null;
+  return { text, image_url: url(a.image_url), button_url: url(a.button_url), button_text: String(a.button_text || "").trim().slice(0, 40), every_n: every, channel_ids: ch && ch.length ? ch : null };
+}
+async function sendAd(chatId: string | number, ad: Record<string, any>) {
+  const body = `<b>📢 Reklama</b>\n\n${esc(ad.text)}`;
+  const extra: Record<string, unknown> = {};
+  if (ad.button_url) extra.reply_markup = { inline_keyboard: [[{ text: ad.button_text || "Batafsil", url: ad.button_url }]] };
+  if (ad.image_url) return tg("sendPhoto", { chat_id: chatId, photo: ad.image_url, caption: body.slice(0, 1024), parse_mode: "HTML", ...extra });
+  return tg("sendMessage", { chat_id: chatId, text: body, parse_mode: "HTML", link_preview_options: { is_disabled: true }, ...extra });
+}
+
 // Mini App signature check (Telegram docs: "Validating data received via the Mini App").
 async function verifyInitData(initData: string) {
   const t = await token();
@@ -149,6 +176,7 @@ function cleanSettings(input: Record<string, unknown> = {}, current: Record<stri
   }
   out.storiesPerPost = Math.min(3, Math.max(1, out.storiesPerPost || 1));
   if (typeof input.paused === "boolean") out.paused = input.paused;
+  if (typeof input.allowAds === "boolean") out.allowAds = input.allowAds;
   return out;
 }
 
@@ -230,7 +258,19 @@ async function postDue() {
         sent++;
         await sleep(80);
       }
-      await sql`update newsbot.channels set posted = ${[...posted].slice(-1500)}, last_post_at = now(), last_error = null where id = ${c.id}`;
+      let since = (c.news_since_ad || 0) + picks.length;
+      if (s.allowAds !== false) {
+        const ads = await sql`select * from newsbot.ads where active = true and (channel_ids is null or ${c.id} = any(channel_ids)) order by sent_count asc, id asc`;
+        const ad = ads.find((a) => since >= a.every_n);
+        if (ad) {
+          await sleep(80);
+          await sendAd(c.id, ad);
+          await sql`update newsbot.ads set sent_count = sent_count + 1 where id = ${ad.id}`;
+          since = 0;
+          sent++;
+        }
+      }
+      await sql`update newsbot.channels set posted = ${[...posted].slice(-1500)}, last_post_at = now(), last_error = null, news_since_ad = ${since} where id = ${c.id}`;
     } catch (e) {
       const err = e as TgError;
       await sql`update newsbot.channels set last_error = ${err.message}, active = ${err.code === 403 ? false : true},
@@ -241,9 +281,10 @@ async function postDue() {
 }
 
 // ---------- bot chat ----------
-function mainKeyboard(app: string, username: string) {
+function mainKeyboard(app: string, username: string, admin = false) {
   const rows: unknown[][] = [];
   if (app) rows.push([{ text: "⚙️ Sozlamalar", web_app: { url: app } }]);
+  if (app && admin) rows.push([{ text: "🛠 Admin panel", web_app: { url: app + "#admin" } }]);
   if (username) rows.push([{ text: "➕ Kanalga qo'shish", url: `https://t.me/${username}?startchannel&admin=post_messages` }]);
   rows.push([{ text: "📰 Namuna", callback_data: "sample" }, { text: "❓ Yordam", callback_data: "help" }]);
   return { inline_keyboard: rows };
@@ -283,7 +324,7 @@ async function handleUpdate(u: Record<string, any>) {
         on conflict (id) do update set title = excluded.title, username = excluded.username, active = true`;
       await send(
         m.from.id,
-        `✅ <b>${(m.chat.title || "Kanal").replace(/[<>&]/g, "")}</b> ulandi!\n\nPostlar hozircha o'chiq. «Sozlamalar»da tilni va vaqtni tanlang, keyin «Kanalga post yuborish»ni yoqing.`,
+        `✅ <b>${(m.chat.title || "Kanal").replace(/[<>&]/g, "")}</b> ulandi!\n\nPostlar hozircha o'chiq. «Sozlamalar»da tilni va vaqtni tanlang, keyin «Kanalga post yuborish»ni yoqing.\n\nℹ️ Bot ba'zan «Reklama» belgisi bilan kam sonli reklama yuborishi mumkin. Buni «Sozlamalar»da o'chirib qo'yishingiz mumkin.`,
         { reply_markup: mainKeyboard(app, username) },
       ).catch(() => {});
     } else {
@@ -293,15 +334,17 @@ async function handleUpdate(u: Record<string, any>) {
   }
   const cb = u.callback_query;
   if (cb) {
+    await touchUser(cb.from);
     await tg("answerCallbackQuery", { callback_query_id: cb.id }).catch(() => {});
     if (cb.data === "sample") await sendSample(cb.from.id, userLang(cb.from.language_code));
-    if (cb.data === "help") await send(cb.from.id, HELP_TEXT, { reply_markup: mainKeyboard(app, username) });
+    if (cb.data === "help") await send(cb.from.id, HELP_TEXT, { reply_markup: mainKeyboard(app, username, await isAdmin(cb.from.id)) });
     return;
   }
   const msg = u.message;
   if (msg?.chat?.type === "private") {
+    await touchUser(msg.from);
     const text = typeof msg.text === "string" ? msg.text : "";
-    await send(msg.chat.id, text.startsWith("/help") ? HELP_TEXT : START_TEXT, { reply_markup: mainKeyboard(app, username) });
+    await send(msg.chat.id, text.startsWith("/help") ? HELP_TEXT : START_TEXT, { reply_markup: mainKeyboard(app, username, await isAdmin(msg.from?.id)) });
   }
 }
 
@@ -314,7 +357,7 @@ async function cronOk(req: Request) {
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
-  const action = new URL(req.url).pathname.split("/").filter(Boolean).pop();
+  const action = new URL(req.url).pathname.split("/").filter(Boolean).pop() || "";
   try {
     if (action === "collect" || action === "post") {
       if (!(await cronOk(req))) return json({ error: "forbidden" }, 403);
@@ -364,6 +407,40 @@ Deno.serve(async (req) => {
     const user = await verifyInitData(String(body.initData || ""));
     if (!user?.id) return json({ error: "Bu sahifani Telegram'dagi bot ichidan oching." }, 401);
 
+    await touchUser(user);
+    const admin = await isAdmin(user.id);
+
+    // ---------- admin panel ----------
+    if (action.startsWith("admin_")) {
+      if (!admin) return json({ error: "Faqat admin uchun." }, 403);
+      if (action === "admin_stats") {
+        const [u] = await sql`select count(*)::int as total, count(*) filter (where last_seen > now() - interval '7 days')::int as week from newsbot.users`;
+        const chans = await sql`select id, title, username, active, settings, last_post_at, last_error, added_at from newsbot.channels order by added_at desc`;
+        const users = await sql`select id, first_name, username, lang, first_seen, last_seen from newsbot.users order by last_seen desc limit 200`;
+        const ads = await sql`select * from newsbot.ads order by id desc`;
+        const [pool] = await sql`select count(*)::int as n from newsbot.pool where fetched_at > now() - interval '24 hours'`;
+        return json({ users: u, userList: users, channels: chans.map((c) => ({ ...c, settings: cleanSettings({}, c.settings) })), ads, storiesToday: pool.n });
+      }
+      if (action === "admin_ad_save") {
+        const a = cleanAd(body.ad || {});
+        if (a.text.length < 5) return json({ error: "Reklama matni juda qisqa." }, 400);
+        const id = Number(body.ad?.id) || 0;
+        const [row] = id
+          ? await sql`update newsbot.ads set text = ${a.text}, image_url = ${a.image_url || null}, button_text = ${a.button_text || null}, button_url = ${a.button_url || null}, every_n = ${a.every_n}, channel_ids = ${a.channel_ids} where id = ${id} returning *`
+          : await sql`insert into newsbot.ads (text, image_url, button_text, button_url, every_n, channel_ids, created_by) values (${a.text}, ${a.image_url || null}, ${a.button_text || null}, ${a.button_url || null}, ${a.every_n}, ${a.channel_ids}, ${user.id}) returning *`;
+        return json({ ok: true, ad: row });
+      }
+      const [ad] = await sql`select * from newsbot.ads where id = ${Number(body.id) || 0}`;
+      if (!ad) return json({ error: "Reklama topilmadi." }, 404);
+      if (action === "admin_ad_preview") { await sendAd(user.id, ad); return json({ ok: true }); }
+      if (action === "admin_ad_toggle") {
+        const [row] = await sql`update newsbot.ads set active = ${Boolean(body.active)} where id = ${ad.id} returning *`;
+        return json({ ok: true, ad: row });
+      }
+      if (action === "admin_ad_delete") { await sql`delete from newsbot.ads where id = ${ad.id}`; return json({ ok: true }); }
+      return json({ error: "unknown action" }, 404);
+    }
+
     if (action === "status") {
       const all = await sql`select id, title, username, settings, last_post_at, last_error from newsbot.channels where active = true`;
       const checks = await Promise.all(all.map((c) => isChannelAdmin(c.id, user.id)));
@@ -376,6 +453,7 @@ Deno.serve(async (req) => {
         channels: mine,
         langs: { uz: { name: "O'zbekcha" }, en: { name: "English" }, ru: { name: "Русский" } },
         postingSwitchOn: (await kvGet<boolean>("posting_enabled")) === true,
+        isAdmin: admin,
         addLink: (await botUsername()) ? `https://t.me/${await botUsername()}?startchannel&admin=post_messages` : "",
       });
     }
