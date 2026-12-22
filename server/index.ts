@@ -1,0 +1,402 @@
+import postgres from "npm:postgres@3.4.5";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { FEEDS, fetchAll } from "./feeds.ts";
+import { type Story, geminiArticle, hash, templateArticle } from "./writer.ts";
+
+const sql = postgres(Deno.env.get("SUPABASE_DB_URL")!, { prepare: false, max: 3, idle_timeout: 20 });
+const FN_URL = `${Deno.env.get("SUPABASE_URL")}/functions/v1/newsbot`;
+const LANGS = ["uz", "en", "ru"];
+const DEFAULT_SETTINGS = { langs: ["uz"], intervalHours: 1, storiesPerPost: 1, paused: false };
+
+const cors = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "content-type",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+};
+const json = (data: unknown, status = 200) =>
+  new Response(JSON.stringify(data), { status, headers: { ...cors, "content-type": "application/json" } });
+const sha256 = (s: string) => createHash("sha256").update(s).digest();
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// ---------- storage helpers ----------
+async function kvGet<T = unknown>(key: string): Promise<T | null> {
+  const [row] = await sql`select value from newsbot.kv where key = ${key}`;
+  return row ? (row.value as T) : null;
+}
+async function kvSet(key: string, value: unknown) {
+  await sql`insert into newsbot.kv (key, value, updated_at) values (${key}, ${sql.json(value as never)}, now())
+            on conflict (key) do update set value = excluded.value, updated_at = now()`;
+}
+async function getSecret(name: string): Promise<string> {
+  const [row] = await sql`select decrypted_secret from vault.decrypted_secrets where name = ${name}`;
+  return row?.decrypted_secret || "";
+}
+async function setSecret(name: string, value: string) {
+  const [row] = await sql`select id from vault.secrets where name = ${name}`;
+  if (row) await sql`select vault.update_secret(${row.id}::uuid, ${value})`;
+  else await sql`select vault.create_secret(${value}, ${name})`;
+}
+
+let tokenCache = "";
+async function token(): Promise<string> {
+  if (!tokenCache) tokenCache = await getSecret("nb_bot_token");
+  return tokenCache;
+}
+async function webhookSecret() {
+  return createHmac("sha256", await token()).update("webhook").digest("hex").slice(0, 48);
+}
+
+// ---------- Telegram ----------
+class TgError extends Error {
+  constructor(msg: string, public code: number) {
+    super(msg);
+  }
+}
+async function tg(method: string, body: Record<string, unknown> = {}, t?: string) {
+  const tk = t || (await token());
+  if (!tk) throw new TgError("Bot tokeni hali saqlanmagan", 0);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const res = await fetch(`https://api.telegram.org/bot${tk}/${method}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10000),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (data.ok) return data.result;
+    const wait = data.parameters?.retry_after;
+    if (res.status === 429 && wait && wait <= 10) {
+      await sleep(wait * 1000);
+      continue;
+    }
+    throw new TgError(`Telegram ${method}: ${data.description || res.status}`, res.status);
+  }
+  throw new TgError(`Telegram ${method}: too many requests`, 429);
+}
+
+async function appUrl() {
+  return (await kvGet<string>("app_url")) || "";
+}
+async function botUsername() {
+  return (await kvGet<string>("bot_username")) || "";
+}
+
+async function setupBot() {
+  const me = await tg("getMe");
+  await kvSet("bot_username", me.username);
+  await tg("setWebhook", {
+    url: `${FN_URL}/telegram`,
+    secret_token: await webhookSecret(),
+    allowed_updates: ["message", "my_chat_member", "callback_query"],
+  });
+  const url = await appUrl();
+  if (url) await tg("setChatMenuButton", { menu_button: { type: "web_app", text: "Sozlamalar", web_app: { url } } });
+  await tg("setMyCommands", {
+    commands: [
+      { command: "start", description: "Bosh menyu" },
+      { command: "help", description: "Yordam" },
+    ],
+  });
+  await tg("setMyDescription", {
+    description: "Kanalingizga O'zbekiston va dunyo yangiliklarini avtomatik yuboradigan bot. Meni kanalga admin qiling va Sozlamalarda til hamda vaqtni tanlang.",
+  }).catch(() => {});
+  return me;
+}
+
+async function isChannelAdmin(channelId: string, userId: number) {
+  try {
+    const m = await tg("getChatMember", { chat_id: channelId, user_id: userId });
+    return m.status === "creator" || m.status === "administrator";
+  } catch {
+    return false;
+  }
+}
+
+// Mini App signature check (Telegram docs: "Validating data received via the Mini App").
+async function verifyInitData(initData: string) {
+  const t = await token();
+  if (!t || !initData) return null;
+  const params = new URLSearchParams(initData);
+  const h = params.get("hash") || "";
+  if (!/^[0-9a-f]{64}$/.test(h)) return null;
+  params.delete("hash");
+  const check = [...params.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}=${v}`).join("\n");
+  const secret = createHmac("sha256", "WebAppData").update(t).digest();
+  const calc = createHmac("sha256", secret).update(check).digest();
+  if (!timingSafeEqual(calc, new Uint8Array(h.match(/../g)!.map((x) => parseInt(x, 16))))) return null;
+  const authDate = Number(params.get("auth_date")) * 1000;
+  if (!authDate || Date.now() - authDate > 24 * 3600 * 1000) return null;
+  try {
+    return JSON.parse(params.get("user") || "null");
+  } catch {
+    return null;
+  }
+}
+
+function cleanSettings(input: Record<string, unknown> = {}, current: Record<string, unknown> = DEFAULT_SETTINGS) {
+  const out = { ...DEFAULT_SETTINGS, ...current } as typeof DEFAULT_SETTINGS;
+  if (Array.isArray(input.langs)) {
+    const langs = (input.langs as string[]).filter((l) => LANGS.includes(l));
+    if (langs.length) out.langs = [...new Set(langs)];
+  }
+  if (input.intervalHours !== undefined) {
+    const v = Math.round(Number(input.intervalHours));
+    if (v >= 1 && v <= 24) out.intervalHours = v;
+  }
+  if (input.storiesPerPost !== undefined) {
+    const v = Math.round(Number(input.storiesPerPost));
+    if (v >= 1 && v <= 3) out.storiesPerPost = v;
+  }
+  out.storiesPerPost = Math.min(3, Math.max(1, out.storiesPerPost || 1));
+  if (typeof input.paused === "boolean") out.paused = input.paused;
+  return out;
+}
+
+// ---------- writing ----------
+async function article(story: Story, seed: string, useAi: { key: string; model: string } | null) {
+  if (useAi) {
+    const ai = await geminiArticle(story, seed, useAi.key, useAi.model);
+    if (ai) return ai;
+  }
+  return templateArticle(story, seed);
+}
+async function aiConfig() {
+  const key = await getSecret("nb_gemini_key");
+  if (!key) return null;
+  return { key, model: (await kvGet<string>("gemini_model")) || "gemini-flash-latest" };
+}
+
+const send = (chatId: string | number, text: string, extra: Record<string, unknown> = {}) =>
+  tg("sendMessage", { chat_id: chatId, text, parse_mode: "HTML", link_preview_options: { is_disabled: true }, ...extra });
+
+async function freshStories(lang: string, limit = 60): Promise<Story[]> {
+  return await sql`select title, link, coalesce(summary, '') as summary, source, lang, coalesce(kind, 'society') as kind
+                   from newsbot.pool
+                   where lang = ${lang} and coalesce(published_at, fetched_at) > now() - interval '36 hours'
+                   order by coalesce(published_at, fetched_at) desc limit ${limit}` as unknown as Story[];
+}
+
+// ---------- jobs ----------
+async function collect() {
+  const { items, errors, counts } = await fetchAll(FEEDS, 7000);
+  let added = 0;
+  for (const i of items) {
+    const r = await sql`insert into newsbot.pool (link, title, summary, source, lang, kind, published_at)
+      values (${i.link}, ${i.title.slice(0, 400)}, ${i.desc.slice(0, 1200)}, ${i.source}, ${i.lang}, ${i.kind},
+              ${i.date ? new Date(Math.min(i.date, Date.now())) : null})
+      on conflict (link) do nothing returning 1`;
+    added += r.length;
+  }
+  await sql`delete from newsbot.pool where fetched_at < now() - interval '4 days'`;
+  const result = { at: new Date().toISOString(), seen: items.length, added, counts, errors };
+  await kvSet("last_collect", result);
+  return result;
+}
+
+async function postDue() {
+  if ((await kvGet<boolean>("posting_enabled")) !== true) return { skipped: "posting is off" };
+  if (!(await token())) return { skipped: "no token" };
+  const channels = await sql`select * from newsbot.channels where active = true`;
+  const now = Date.now();
+  const hourSeed = String(Math.floor(now / 3600000));
+  const ai = await aiConfig();
+  const pools: Record<string, Story[]> = {};
+  let sent = 0;
+  let aiCalls = 0;
+  for (const c of channels) {
+    const s = cleanSettings({}, c.settings);
+    const last = c.last_post_at ? new Date(c.last_post_at).getTime() : 0;
+    if (s.paused || now - last < s.intervalHours * 3600000 - 5 * 60000) continue;
+    const posted = new Set<string>(c.posted || []);
+    const picks: Story[] = [];
+    for (const lang of s.langs) {
+      pools[lang] ??= await freshStories(lang);
+      // Each channel sorts the pool its own way, so channels rarely get the same story at the same time.
+      const mine = pools[lang]
+        .filter((st) => !posted.has(st.link))
+        .map((st, idx) => ({ st, score: idx * 1000 + (hash(c.id + st.link + hourSeed) % 4000) }))
+        .sort((a, b) => a.score - b.score)
+        .slice(0, s.storiesPerPost)
+        .map((x) => x.st);
+      picks.push(...mine);
+    }
+    if (!picks.length) continue;
+    try {
+      for (const st of picks) {
+        const useAi = ai && aiCalls < 30 ? ai : null;
+        if (useAi) aiCalls++;
+        await send(c.id, await article(st, c.id + st.link + hourSeed, useAi));
+        posted.add(st.link);
+        sent++;
+        await sleep(80);
+      }
+      await sql`update newsbot.channels set posted = ${[...posted].slice(-1500)}, last_post_at = now(), last_error = null where id = ${c.id}`;
+    } catch (e) {
+      const err = e as TgError;
+      await sql`update newsbot.channels set last_error = ${err.message}, active = ${err.code === 403 ? false : true},
+                posted = ${[...posted].slice(-1500)} where id = ${c.id}`;
+    }
+  }
+  return { channels: channels.length, sent, aiCalls };
+}
+
+// ---------- bot chat ----------
+function mainKeyboard(app: string, username: string) {
+  const rows: unknown[][] = [];
+  if (app) rows.push([{ text: "⚙️ Sozlamalar", web_app: { url: app } }]);
+  if (username) rows.push([{ text: "➕ Kanalga qo'shish", url: `https://t.me/${username}?startchannel&admin=post_messages` }]);
+  rows.push([{ text: "📰 Namuna", callback_data: "sample" }, { text: "❓ Yordam", callback_data: "help" }]);
+  return { inline_keyboard: rows };
+}
+const START_TEXT =
+  "🗞 <b>Assalomu alaykum!</b>\n\nMen kanalingizga O'zbekiston va dunyo yangiliklarini maqola ko'rinishida avtomatik yuboraman.\n\n" +
+  "1️⃣ «Kanalga qo'shish» tugmasini bosing va meni admin qiling.\n2️⃣ «Sozlamalar»da tilni va necha soatda post chiqishini tanlang.\n3️⃣ Tamom! Qolganini men qilaman.";
+const HELP_TEXT =
+  "❓ <b>Yordam</b>\n\n• Meni kanalingizga admin qilib qo'shing (faqat «Post yuborish» huquqi kerak).\n" +
+  "• «Sozlamalar»da: til (O'zbekcha, English, Русский), har necha soatda post, bir vaqtda nechta maqola, vaqtincha to'xtatish.\n" +
+  "• Har bir kanal o'z sozlamalariga ega, va har kanalga yangiliklar boshqacha tartibda va uslubda chiqadi.\n" +
+  "• Har bir maqola ostida manba havolasi bo'ladi.";
+
+function userLang(code?: string) {
+  if (code?.startsWith("ru")) return "ru";
+  if (code?.startsWith("en")) return "en";
+  return "uz";
+}
+
+async function sendSample(chatId: number, lang: string) {
+  const list = await freshStories(lang, 10);
+  if (!list.length) return send(chatId, "Hozircha yangi xabar yo'q, birozdan keyin urinib ko'ring.");
+  const st = list[hash(String(Date.now())) % list.length];
+  await send(chatId, "👇 Kanalingizda shunday ko'rinadi (bu faqat sizga yuborildi):");
+  await send(chatId, await article(st, String(chatId) + st.link + Date.now(), await aiConfig()));
+}
+
+async function handleUpdate(u: Record<string, any>) {
+  const app = await appUrl();
+  const username = await botUsername();
+  const m = u.my_chat_member;
+  if (m && m.chat?.type === "channel") {
+    const status = m.new_chat_member?.status;
+    if (status === "administrator") {
+      await sql`insert into newsbot.channels (id, title, username, active, added_by)
+        values (${String(m.chat.id)}, ${m.chat.title || ""}, ${m.chat.username ? "@" + m.chat.username : ""}, true, ${String(m.from?.id || "")})
+        on conflict (id) do update set title = excluded.title, username = excluded.username, active = true`;
+      await send(
+        m.from.id,
+        `✅ <b>${(m.chat.title || "Kanal").replace(/[<>&]/g, "")}</b> ulandi!\n\nHozircha: o'zbekcha, har 1 soatda 1 ta maqola. O'zgartirish uchun «Sozlamalar»ni bosing.`,
+        { reply_markup: mainKeyboard(app, username) },
+      ).catch(() => {});
+    } else {
+      await sql`update newsbot.channels set active = false where id = ${String(m.chat.id)}`;
+    }
+    return;
+  }
+  const cb = u.callback_query;
+  if (cb) {
+    await tg("answerCallbackQuery", { callback_query_id: cb.id }).catch(() => {});
+    if (cb.data === "sample") await sendSample(cb.from.id, userLang(cb.from.language_code));
+    if (cb.data === "help") await send(cb.from.id, HELP_TEXT, { reply_markup: mainKeyboard(app, username) });
+    return;
+  }
+  const msg = u.message;
+  if (msg?.chat?.type === "private") {
+    const text = typeof msg.text === "string" ? msg.text : "";
+    await send(msg.chat.id, text.startsWith("/help") ? HELP_TEXT : START_TEXT, { reply_markup: mainKeyboard(app, username) });
+  }
+}
+
+// ---------- HTTP ----------
+async function cronOk(req: Request) {
+  const s = await getSecret("nb_cron_secret");
+  const got = req.headers.get("x-cron-secret") || "";
+  return s.length > 20 && got.length === s.length && timingSafeEqual(sha256(got), sha256(s));
+}
+
+Deno.serve(async (req) => {
+  if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
+  const action = new URL(req.url).pathname.split("/").filter(Boolean).pop();
+  try {
+    if (action === "collect" || action === "post") {
+      if (!(await cronOk(req))) return json({ error: "forbidden" }, 403);
+      return json(action === "collect" ? await collect() : await postDue());
+    }
+
+    if (action === "telegram") {
+      const t = await token();
+      if (!t || req.headers.get("x-telegram-bot-api-secret-token") !== (await webhookSecret())) return json({ error: "forbidden" }, 403);
+      const u = await req.json();
+      try {
+        await handleUpdate(u);
+      } catch (e) {
+        console.error("update failed", (e as Error).message);
+      }
+      return json({ ok: true });
+    }
+
+    if (req.method !== "POST") return json({ ok: true, service: "newsbot" });
+    const body = await req.json().catch(() => ({}));
+
+    // One-time setup: the owner pastes the BotFather token on the private setup page.
+    if (action === "claim") {
+      const code = String(body.code || "");
+      const stored = (await kvGet<string>("setup_hash")) || "";
+      if (stored.length !== 64 || !code) return json({ error: "Havola noto'g'ri." }, 403);
+      const given = createHash("sha256").update(code).digest("hex");
+      if (!timingSafeEqual(sha256(given), sha256(stored))) return json({ error: "Havola noto'g'ri." }, 403);
+      if ((await kvGet<string>("setup_used")) === stored) return json({ error: "Bu havola allaqachon ishlatilgan." }, 410);
+      const newToken = String(body.token || "").trim();
+      if (!/^\d{5,}:[A-Za-z0-9_-]{30,}$/.test(newToken)) return json({ error: "Token noto'g'ri ko'rinishda." }, 400);
+      try {
+        await tg("getMe", {}, newToken);
+      } catch {
+        return json({ error: "Telegram bu tokenni qabul qilmadi. BotFather'dan yangisini oling." }, 400);
+      }
+      await setSecret("nb_bot_token", newToken);
+      const gem = String(body.gemini || "").trim();
+      if (gem) await setSecret("nb_gemini_key", gem);
+      tokenCache = "";
+      await kvSet("setup_used", stored);
+      const me = await setupBot();
+      return json({ ok: true, bot: "@" + me.username, link: `https://t.me/${me.username}` });
+    }
+
+    // Mini app calls, signed by Telegram.
+    const user = await verifyInitData(String(body.initData || ""));
+    if (!user?.id) return json({ error: "Bu sahifani Telegram'dagi bot ichidan oching." }, 401);
+
+    if (action === "status") {
+      const all = await sql`select id, title, username, settings, last_post_at, last_error from newsbot.channels where active = true`;
+      const checks = await Promise.all(all.map((c) => isChannelAdmin(c.id, user.id)));
+      const mine = all.filter((_, i) => checks[i]).map((c) => ({
+        id: c.id, title: c.title, username: c.username, settings: cleanSettings({}, c.settings),
+        lastPostAt: c.last_post_at, lastError: c.last_error || "",
+      }));
+      return json({
+        me: user.first_name,
+        channels: mine,
+        langs: { uz: { name: "O'zbekcha" }, en: { name: "English" }, ru: { name: "Русский" } },
+        postingSwitchOn: (await kvGet<boolean>("posting_enabled")) === true,
+        addLink: (await botUsername()) ? `https://t.me/${await botUsername()}?startchannel&admin=post_messages` : "",
+      });
+    }
+
+    const [channel] = await sql`select * from newsbot.channels where id = ${String(body.channelId || "")} and active = true`;
+    if (!channel) return json({ error: "Kanal topilmadi. Botni kanalga admin qilib qo'shing." }, 404);
+    if (!(await isChannelAdmin(channel.id, user.id))) return json({ error: "Bu kanalni faqat uning adminlari sozlay oladi." }, 403);
+
+    if (action === "save") {
+      const s = cleanSettings(body.settings || {}, channel.settings);
+      await sql`update newsbot.channels set settings = ${sql.json(s)} where id = ${channel.id}`;
+      return json({ ok: true, settings: s });
+    }
+    if (action === "preview") {
+      const s = cleanSettings({}, channel.settings);
+      await sendSample(user.id, s.langs[0]);
+      return json({ sent: 1 });
+    }
+    return json({ error: "unknown action" }, 404);
+  } catch (e) {
+    console.error(action, (e as Error).message);
+    return json({ error: "Server xatosi, birozdan keyin urinib ko'ring." }, 500);
+  }
+});

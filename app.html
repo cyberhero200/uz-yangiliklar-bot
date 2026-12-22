@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="uz">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Yangiliklar bot sozlamalari</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --bg: var(--tg-theme-bg-color, #fff); --text: var(--tg-theme-text-color, #111);
+    --hint: var(--tg-theme-hint-color, #888); --card: var(--tg-theme-secondary-bg-color, #f2f2f5);
+    --accent: var(--tg-theme-button-color, #2481cc); --accent-text: var(--tg-theme-button-text-color, #fff);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px 16px 90px; font: 16px/1.4 -apple-system, system-ui, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+  h1 { font-size: 22px; margin: 4px 0 4px; }
+  .sub { color: var(--hint); margin: 0 0 16px; font-size: 14px; }
+  .card { background: var(--card); border-radius: 14px; padding: 14px; margin-bottom: 12px; }
+  .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--hint); margin: 0 0 10px; font-weight: 600; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chip { border: 1.5px solid var(--hint); background: transparent; color: var(--text); border-radius: 999px; padding: 9px 14px; font-size: 15px; cursor: pointer; }
+  .chip.on { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .stepper { display: flex; align-items: center; gap: 12px; }
+  .stepper button { width: 40px; height: 40px; border-radius: 12px; border: none; background: var(--accent); color: var(--accent-text); font-size: 22px; cursor: pointer; }
+  .big { font-size: 22px; font-weight: 700; min-width: 70px; text-align: center; }
+  input[type=text] { width: 100%; padding: 12px; border-radius: 12px; border: 1.5px solid var(--hint); background: var(--bg); color: var(--text); font-size: 16px; }
+  .btn { width: 100%; padding: 13px; border-radius: 12px; border: none; font-size: 16px; font-weight: 600; cursor: pointer; margin-top: 10px; background: var(--accent); color: var(--accent-text); }
+  .btn.ghost { background: transparent; color: var(--accent); border: 1.5px solid var(--accent); }
+  .status { font-size: 14px; color: var(--hint); }
+  .warn { background: #fff4e0; color: #7a4b00; border-radius: 12px; padding: 12px; font-size: 14px; margin-bottom: 12px; }
+  .ok { color: #1a8a3a; }
+  .switch { position: relative; width: 52px; height: 32px; flex: none; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider { position: absolute; inset: 0; background: var(--hint); border-radius: 999px; transition: .2s; }
+  .slider:before { content: ""; position: absolute; width: 26px; height: 26px; left: 3px; top: 3px; background: #fff; border-radius: 50%; transition: .2s; }
+  .switch input:checked + .slider { background: var(--accent); }
+  .switch input:checked + .slider:before { transform: translateX(20px); }
+  #msg { text-align: center; font-size: 14px; min-height: 20px; margin-top: 8px; }
+  .chlist button { display: block; width: 100%; text-align: left; margin-top: 8px; }
+</style>
+</head>
+<body>
+  <h1>🗞 Yangiliklar bot</h1>
+  <p class="sub" id="hello">Yuklanmoqda…</p>
+  <div class="card" id="empty" hidden>
+    <h2>Kanal ulanmagan</h2>
+    <p>Botni kanalingizga admin qilib qo'shing (faqat «Post yuborish» huquqi kerak). Keyin bu sahifani qayta oching.</p>
+    <button class="btn" id="addBtn" hidden>➕ Kanalga qo'shish</button>
+    <button class="btn ghost" onclick="location.reload()">Qayta tekshirish</button>
+  </div>
+  <div id="app" hidden>
+    <div class="warn" id="switchWarn" hidden>Bot hali yangilik yubormayapti. U ishga tushganda kanalingizga tanlagan vaqtingizda post chiqa boshlaydi.</div>
+    <div class="card" id="pickCard">
+      <h2>Kanal</h2>
+      <div class="chips" id="chlist"></div>
+    </div>
+
+    <div class="card">
+      <h2>Tillar</h2>
+      <div class="chips" id="langs"></div>
+      <p class="status">Har bir tilda alohida maqola chiqadi. Har kanalga yangiliklar boshqacha tartib va uslubda yoziladi.</p>
+    </div>
+
+    <div class="card">
+      <h2>Har necha soatda</h2>
+      <div class="row">
+        <span>Postlar orasidagi vaqt</span>
+        <div class="stepper"><button id="hMinus">−</button><span class="big" id="hours">1 soat</span><button id="hPlus">+</button></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Bitta vaqtda nechta maqola</h2>
+      <div class="row">
+        <span>Maqolalar soni</span>
+        <div class="stepper"><button id="sMinus">−</button><span class="big" id="stories">1</span><button id="sPlus">+</button></div>
+      </div>
+    </div>
+
+
+    <div class="card">
+      <div class="row"><span>Vaqtincha to'xtatish</span><label class="switch"><input type="checkbox" id="paused"><span class="slider"></span></label></div>
+      <p class="status" id="lastPost"></p>
+    </div>
+
+    <button class="btn ghost" id="preview">Namunani menga yuborish</button>
+    <p class="status" style="text-align:center">Namuna faqat sizning shaxsiy chatingizga keladi, kanalga emas.</p>
+    <div id="msg"></div>
+  </div>
+
+<script>
+const API = "https://gprqofacfnyreowakgre.supabase.co/functions/v1/newsbot";
+const tgApp = window.Telegram?.WebApp;
+tgApp?.ready(); tgApp?.expand();
+const initData = tgApp?.initData || "";
+let S = null, LANGS = {}, CH = [], current = null;
+const $ = (id) => document.getElementById(id);
+const say = (t, good) => { $("msg").textContent = t; $("msg").className = good ? "ok" : ""; };
+
+async function api(action, extra = {}) {
+  const r = await fetch(API + "/" + action, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ initData, ...extra }) });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || ("Xato " + r.status));
+  return d;
+}
+
+function render() {
+  $("langs").innerHTML = "";
+  for (const [code, l] of Object.entries(LANGS)) {
+    const b = document.createElement("button");
+    b.className = "chip" + (S.langs.includes(code) ? " on" : "");
+    b.textContent = l.name;
+    b.onclick = () => {
+      const has = S.langs.includes(code);
+      if (has && S.langs.length === 1) return say("Kamida bitta til tanlang");
+      S.langs = has ? S.langs.filter((x) => x !== code) : [...S.langs, code];
+      changed();
+    };
+    $("langs").appendChild(b);
+  }
+  $("hours").textContent = S.intervalHours + " soat";
+  $("stories").textContent = S.storiesPerPost;
+  $("chlist").innerHTML = "";
+  for (const c of CH) {
+    const b = document.createElement("button");
+    b.className = "chip" + (c.id === current.id ? " on" : "");
+    b.textContent = c.title || c.username || c.id;
+    b.onclick = () => { current = c; S = c.settings; showLast(); render(); };
+    $("chlist").appendChild(b);
+  }
+  $("paused").checked = !!S.paused;
+}
+
+function showLast() {
+  $("lastPost").textContent = current.lastPostAt ? "Oxirgi post: " + new Date(current.lastPostAt).toLocaleString("uz-UZ", { timeZone: "Asia/Samarkand" }) : "Hali post chiqmagan.";
+}
+let saveTimer;
+function changed() {
+  render();
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(save, 500);
+}
+async function save() {
+  try { const d = await api("save", { channelId: current.id, settings: S }); S = current.settings = d.settings; render(); say("Saqlandi ✓", true); tgApp?.HapticFeedback?.notificationOccurred("success"); }
+  catch (e) { say(e.message); }
+}
+
+$("hMinus").onclick = () => { S.intervalHours = Math.max(1, S.intervalHours - 1); changed(); };
+$("hPlus").onclick = () => { S.intervalHours = Math.min(24, S.intervalHours + 1); changed(); };
+$("sMinus").onclick = () => { S.storiesPerPost = Math.max(1, S.storiesPerPost - 1); changed(); };
+$("sPlus").onclick = () => { S.storiesPerPost = Math.min(3, S.storiesPerPost + 1); changed(); };
+$("paused").onchange = (e) => { S.paused = e.target.checked; changed(); };
+
+$("preview").onclick = async () => {
+  say("Namuna tayyorlanmoqda… (20 soniyagacha)");
+  try { const d = await api("preview", { channelId: current.id }); say(d.sent ? "Namuna shaxsiy chatingizga yuborildi ✓" : "Yangi yangilik topilmadi", !!d.sent); }
+  catch (e) { say(e.message); }
+};
+
+(async () => {
+  if (!initData) { $("hello").textContent = "Bu sahifani Telegram'dagi bot ichidan oching."; return; }
+  try {
+    const d = await api("status");
+    LANGS = d.langs; CH = d.channels;
+    $("hello").textContent = "Salom, " + (d.me || "do'stim") + "! Kanalingiz uchun til va vaqtni tanlang.";
+    if (!CH.length) {
+      $("empty").hidden = false;
+      if (d.addLink) { $("addBtn").hidden = false; $("addBtn").onclick = () => tgApp.openTelegramLink(d.addLink); }
+      return;
+    }
+    current = CH[0]; S = current.settings;
+    $("switchWarn").hidden = d.postingSwitchOn;
+    $("pickCard").hidden = CH.length < 2;
+    $("app").hidden = false;
+    showLast(); render();
+  } catch (e) { $("hello").textContent = e.message; }
+})();
+</script>
+</body>
+</html>
