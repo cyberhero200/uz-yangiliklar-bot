@@ -56,7 +56,7 @@ export async function vitalTopics(): Promise<Topic[]> {
 // Returns null when the article has no photo that may be reused with credit.
 export async function loadPage(title: string): Promise<Page | null> {
   const d = await getJson(
-    `${WIKI}action=query&redirects=1&prop=pageimages|extracts|info&piprop=name&pilicense=free&explaintext=1&exintro=1&inprop=url&titles=${encodeURIComponent(title)}`,
+    `${WIKI}action=query&redirects=1&prop=pageimages|extracts|info&piprop=name&pilicense=free&explaintext=1&exsectionformat=plain&inprop=url&titles=${encodeURIComponent(title)}`,
   );
   const p = d.query?.pages?.[0];
   if (!p?.pageimage || !p.extract || p.extract.length < 300) return null;
@@ -64,7 +64,7 @@ export async function loadPage(title: string): Promise<Page | null> {
     `${WIKI}action=query&prop=imageinfo&iiprop=url|extmetadata|mime|size&iiurlwidth=1280&iiextmetadatafilter=Artist|LicenseShortName&titles=${encodeURIComponent("File:" + p.pageimage)}`,
   );
   const photo = photoInfo(f.query?.pages?.[0]?.imageinfo?.[0]);
-  return photo && { title: p.title, url: p.fullurl, extract: p.extract.slice(0, 5000), ...photo };
+  return photo && { title: p.title, url: p.fullurl, extract: p.extract.slice(0, 12000), ...photo };
 }
 // deno-lint-ignore no-explicit-any
 export function photoInfo(info: any): Pick<Fact, "image_url" | "photo_author" | "photo_license" | "photo_page"> | null {
@@ -98,21 +98,24 @@ const SCHEMA = {
 
 function prompt(page: Page, hook: string) {
   return `You write short "Did you know?" posts for Telegram channels read by ordinary people of all ages in Uzbekistan.
-Find the single most surprising and useful fact in the source below${hook ? ` (Wikipedia's editors picked this one: "${hook}")` : ""} and write it as a post in Uzbek (Latin script, natural literary Uzbek), English and Russian. All three say the same thing.
+Find the single most surprising fact, the kind people retell to friends, in the source below${hook ? ` (Wikipedia's editors picked this one: "${hook}")` : ""} and write it as a post in Uzbek (Latin script, natural literary Uzbek), English and Russian. All three say the same thing.
 
 For each language:
-- title: the fact itself as a catchy question or statement, at most 110 characters, no "Did you know" at the start.
+- title: the surprising fact itself, stated in full in one sentence of at most 110 characters. No definitions, no "Did you know".
 - body: 2 or 3 simple sentences that explain the fact, at most 420 characters. Explain any special term in plain words.
 - question: one short question that makes the reader think or answer in the comments, at most 100 characters.
 
 Rules: use ONLY information from the source. Do not add numbers, names, dates or claims that are not in it. Plain text, no markdown, no emoji.
-score: from 1 to 10, how interesting this is to an ordinary reader who has never heard of the topic.
+Uzbek spelling: use the standard alphabet with o', g', sh, ch and always write the apostrophe (bo'lib, ko'p, to'g'ri, ma'no, yo'q). Never write ö, ğ, ş or ç. Check every Uzbek word and make sure the sentence sounds natural to a native reader.
+score: from 1 to 10, how surprising this is to an ordinary reader. Give 7 or more only if most people do not know it and would want to share it.
 suitable: false if it is about sex, drugs, alcohol, killings, war crimes, current politics, religious disputes or gossip about a living person, or if the source holds no interesting fact.
 
 Source article: ${page.title}
 ${page.extract}`;
 }
 
+// Common Uzbek words with the apostrophe lost, or letters from the other alphabet.
+const BAD_UZ = /[öğşç]|(?<![\p{L}'])(bol(?:ib|gan|adi|ishi|sa|di)|kor(?:gan|ish|adi|inadi)\p{L}*|kop(?:lab|roq)?|yoq|togri|songgi|mano(?:ni|si)?|malum\p{L}*|oz(?:i|ining|iga)|ozbek\p{L}*|organ(?:ish|gan)\p{L}*|yol(?:i|da)?)(?![\p{L}'])/iu;
 const digits = (s: string) => (s.match(/\d[\d.,\u00a0\u202f ]*\d|\d/g) || []).map((n) => n.replace(/\D/g, ""));
 // Every longer number in the post must also be in the source, so an invented figure never goes out.
 export function inventedNumber(text: string, source: string): string {
@@ -130,24 +133,35 @@ export function checkTexts(out: Record<string, unknown>, source: string): string
     const n = inventedNumber(all, source);
     if (n) return `${lang}: number ${n} is not in the source`;
   }
-  return "";
+  const uz = out.uz as FactText;
+  const bad = `${uz.title} ${uz.body} ${uz.question}`.replace(/[\u2018\u2019\u02bb\u02bc`]/g, "'").match(BAD_UZ);
+  return bad ? `uz: spelling "${bad[0]}"` : "";
+}
+
+async function askGemini(text: string, model: string, key: string, timeoutMs: number): Promise<string> {
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-goog-api-key": key },
+    body: JSON.stringify({
+      contents: [{ parts: [{ text }] }],
+      generationConfig: { temperature: 0.7, maxOutputTokens: 8192, responseMimeType: "application/json", responseSchema: SCHEMA },
+    }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`Gemini HTTP ${res.status}: ${String(data?.error?.message || "").slice(0, 200)}`);
+  const out = (data?.candidates?.[0]?.content?.parts || []).map((p: { text?: string }) => p.text || "").join("");
+  if (!out) throw new Error(`Gemini gave no text (${data?.candidates?.[0]?.finishReason || "no candidate"})`);
+  return out;
 }
 
 // Throws when Gemini does not answer, so the topic can be tried again later.
 export async function writeFact(page: Page, hook: string, ai: { key: string; model: string }) {
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${ai.model}:generateContent`, {
-    method: "POST",
-    headers: { "content-type": "application/json", "x-goog-api-key": ai.key },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: prompt(page, hook) }] }],
-      generationConfig: { temperature: 0.7, maxOutputTokens: 8192, responseMimeType: "application/json", responseSchema: SCHEMA },
-    }),
-    signal: AbortSignal.timeout(60000),
+  // The first model writes better Uzbek. The bot's usual one steps in when the first is overloaded.
+  const text = await askGemini(prompt(page, hook), "gemini-3.6-flash", ai.key, 35000).catch((e) => {
+    console.error("fact model busy", (e as Error).message);
+    return askGemini(prompt(page, hook), ai.model, ai.key, 25000);
   });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(`Gemini HTTP ${res.status}: ${String(data?.error?.message || "").slice(0, 200)}`);
-  const text = (data?.candidates?.[0]?.content?.parts || []).map((p: { text?: string }) => p.text || "").join("");
-  if (!text) throw new Error(`Gemini gave no text (${data?.candidates?.[0]?.finishReason || "no candidate"})`);
   const out = JSON.parse(text);
   const problem = checkTexts(out, `${page.title}\n${page.extract}\n${hook}`);
   return { problem, score: Number(out.score) || 0, texts: Object.fromEntries(LANGS.map((l) => [l, out[l]])) as Record<string, FactText> };
