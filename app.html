@@ -146,6 +146,10 @@
     <div class="card"><div class="chips" id="langs"></div></div>
     <div class="note">Har bir tanlangan tilda alohida maqola chiqadi.</div>
 
+    <div class="label">Nima chiqsin</div>
+    <div class="card"><div class="seg" id="content"></div></div>
+    <div class="note">Aralash: yangilik va qiziqarli fakt navbatma-navbat chiqadi. Faktlar Vikipediyadan olinadi.</div>
+
     <div class="label">Har necha soatda</div>
     <div class="card">
       <div class="seg" id="hoursQuick"></div>
@@ -228,6 +232,7 @@ const haptic = (t) => { try { t === "ok" ? tgApp.HapticFeedback.notificationOccu
 const $ = (id) => document.getElementById(id);
 const LANG_FLAGS = { uz: "🇺🇿", en: "🇬🇧", ru: "🇷🇺" };
 const QUICK_HOURS = [1, 2, 3, 6];
+const CONTENT = { mix: "🌍 Aralash", news: "📰 Yangilik", facts: "💡 Fakt" };
 let S = null, LANGS = {}, CH = [], current = null;
 
 let toastTimer;
@@ -266,7 +271,7 @@ function render() {
   $("posting").checked = on;
   $("power").classList.toggle("on", on);
   $("powerDot").textContent = on ? "▶️" : "⏸";
-  $("postState").textContent = on ? "Yoqilgan, bot yangilik yuboradi" : "O'chiq, kanalga hech narsa chiqmaydi";
+  $("postState").textContent = on ? "Yoqilgan, bot post yuboradi" : "O'chiq, kanalga hech narsa chiqmaydi";
   $("lastError").hidden = !current.lastError;
   $("lastError").textContent = current.lastError ? "Oxirgi urinishda xato: " + current.lastError : "";
 
@@ -282,6 +287,15 @@ function render() {
       changed();
     };
     $("langs").appendChild(b);
+  }
+
+  $("content").innerHTML = "";
+  for (const [code, name] of Object.entries(CONTENT)) {
+    const b = document.createElement("button");
+    b.className = "chip" + ((S.content || "mix") === code ? " on" : "");
+    b.textContent = name;
+    b.onclick = () => { S.content = code; changed(); };
+    $("content").appendChild(b);
   }
 
   $("hoursQuick").innerHTML = "";

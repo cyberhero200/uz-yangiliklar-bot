@@ -1,13 +1,15 @@
 import postgres from "npm:postgres@3.4.5";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { FEEDS, fetchAll } from "./feeds.ts";
+import { type Fact, type Topic, dykTopics, factHtml, loadPage, vitalTopics, writeFact } from "./facts.ts";
 import { findImage, visibleLength } from "./images.ts";
 import { type Story, geminiArticle, hash, templateArticle } from "./writer.ts";
 
 const sql = postgres(Deno.env.get("SUPABASE_DB_URL")!, { prepare: false, max: 3, idle_timeout: 20 });
 const FN_URL = `${Deno.env.get("SUPABASE_URL")}/functions/v1/newsbot`;
 const LANGS = ["uz", "en", "ru"];
-const DEFAULT_SETTINGS = { langs: ["uz"], intervalHours: 1, storiesPerPost: 1, paused: true, termsAccepted: false };
+const CONTENT = ["mix", "news", "facts"];
+const DEFAULT_SETTINGS = { langs: ["uz"], content: "mix", intervalHours: 1, storiesPerPost: 1, paused: true, termsAccepted: false };
 
 const cors = {
   "Access-Control-Allow-Origin": "*",
@@ -190,6 +192,8 @@ function cleanSettings(input: Record<string, unknown> = {}, current: Record<stri
     const v = Math.round(Number(input.storiesPerPost));
     if (v >= 1 && v <= 3) out.storiesPerPost = v;
   }
+  if (CONTENT.includes(input.content as string)) out.content = input.content as string;
+  if (!CONTENT.includes(out.content)) out.content = "mix";
   out.storiesPerPost = Math.min(3, Math.max(1, out.storiesPerPost || 1));
   if (input.termsAccepted === true) out.termsAccepted = true;
   if (typeof input.paused === "boolean") out.paused = input.paused;
@@ -303,6 +307,57 @@ async function freshStories(lang: string, limit = 60): Promise<Story[]> {
                    order by coalesce(published_at, fetched_at) desc limit ${limit}` as unknown as Story[];
 }
 
+// ---------- facts ----------
+const sendFact = (chatId: string | number, f: Fact, lang: string, sig = "") =>
+  sendStory(chatId, { image: f.image_url } as Story, factHtml(f, lang) + sig);
+const factKey = (f: Fact) => `fact:${f.id}`;
+async function readyFacts(limit = 200): Promise<Fact[]> {
+  return await sql`select id::int, title, url, image_url, photo_author, photo_license, photo_page, texts from newsbot.facts
+                   where status = 'ok' order by id desc limit ${limit}` as unknown as Fact[];
+}
+
+// Writes new facts until every posting channel has 15 it has not shown yet.
+async function makeFacts(want = 2) {
+  const ai = await aiConfig();
+  if (!ai) return { skipped: "no Gemini key" };
+  const [stock] = await sql`
+    select (select count(*) from newsbot.facts where created_at > now() - interval '24 hours')::int as tried,
+           coalesce((select min(n) from (
+             select count(f.id) as n from newsbot.channels c left join newsbot.facts f on f.status = 'ok' and not ('fact:' || f.id = any(c.posted))
+             where c.active and coalesce((c.settings->>'paused')::boolean, true) = false group by c.id) x),
+             (select count(*) from newsbot.facts where status = 'ok'))::int as unseen`;
+  if (stock.unseen >= 15) return { skipped: "enough facts", ...stock };
+  if (stock.tried >= 80) return { skipped: "daily limit", ...stock };
+  const result = { made: 0, tried: 0, notes: [] as string[], error: "" };
+  try {
+    const [dyk, vital] = await Promise.all([dykTopics().catch(() => []), vitalTopics()]);
+    const known = new Set((await sql`select title from newsbot.facts`).map((x) => x.title));
+    const queue: Topic[] = [];
+    const shuffled = (t: Topic[]) => t.filter((x) => !known.has(x.title)).map((x) => ({ x, r: Math.random() })).sort((a, b) => a.r - b.r).map((y) => y.x);
+    const a = shuffled(vital), b = shuffled(dyk);
+    for (let i = 0; i < 4; i++) queue.push(...[a[i], b[i]].filter(Boolean));
+    const started = Date.now();
+    for (const t of queue) {
+      if (result.made >= want || Date.now() - started > 60000) break;
+      result.tried++;
+      const page = await loadPage(t.title);
+      const w = page && await writeFact(page, t.hook, ai);
+      const note = !page ? "no free photo" : w!.problem;
+      await sql`insert into newsbot.facts (title, origin, url, image_url, photo_author, photo_license, photo_page, texts, score, status, note)
+        values (${t.title}, ${t.origin}, ${page?.url || null}, ${page?.image_url || null}, ${page?.photo_author || null}, ${page?.photo_license || null},
+                ${page?.photo_page || null}, ${w ? sql.json(w.texts as never) : null}, ${w?.score ?? null}, ${note ? "skipped" : "ok"}, ${note || null})
+        on conflict (title) do nothing`;
+      if (note) result.notes.push(`${t.title}: ${note}`);
+      else result.made++;
+    }
+  } catch (e) {
+    result.error = (e as Error).message;
+    console.error("facts failed", result.error);
+  }
+  await kvSet("last_facts", { at: new Date().toISOString(), ...result });
+  return result;
+}
+
 // ---------- jobs ----------
 async function collect() {
   const { items, errors, counts } = await fetchAll(FEEDS, 7000);
@@ -331,6 +386,7 @@ async function postDue() {
   const hourSeed = String(Math.floor(now / 3600000));
   const ai = await aiConfig();
   const pools: Record<string, Story[]> = {};
+  const facts = await readyFacts();
   let sent = 0;
   let aiCalls = 0;
   for (const c of channels) {
@@ -338,28 +394,44 @@ async function postDue() {
     const last = c.last_post_at ? new Date(c.last_post_at).getTime() : 0;
     if (s.paused || now - last < s.intervalHours * 3600000 - 5 * 60000) continue;
     const posted = new Set<string>(c.posted || []);
-    const picks: Story[] = [];
+    const picks: { key: string; send: (sig: string) => Promise<unknown> }[] = [];
+    // "mix" with one post at a time: news and a fact take turns. With more posts at a time, one of them is a fact.
+    const lastWasFact = String((c.posted || []).at(-1) || "").startsWith("fact:");
+    const factCount = s.content === "facts" ? s.storiesPerPost : s.content === "news" || (s.storiesPerPost === 1 && lastWasFact) ? 0 : 1;
+    const myFacts = facts
+      .filter((f) => !posted.has(factKey(f)))
+      .sort((a, b) => hash(c.id + factKey(a)) - hash(c.id + factKey(b)))
+      .slice(0, factCount);
+    const newsCount = s.content === "facts" ? 0 : s.storiesPerPost - myFacts.length;
     for (const lang of s.langs) {
       pools[lang] ??= await freshStories(lang);
       // Each channel sorts the pool its own way, so channels rarely get the same story at the same time.
       const unseen = pools[lang].filter((st) => !posted.has(st.link));
       const withImage = unseen.filter((st) => st.image);
-      const mine = (withImage.length >= s.storiesPerPost ? withImage : unseen)
+      const mine = (withImage.length >= newsCount ? withImage : unseen)
         .map((st, idx) => ({ st, score: idx * 1000 + (hash(c.id + st.link + hourSeed) % 4000) }))
         .sort((a, b) => a.score - b.score)
-        .slice(0, s.storiesPerPost)
+        .slice(0, newsCount)
         .map((x) => x.st);
-      picks.push(...mine);
+      for (const st of mine) {
+        picks.push({
+          key: st.link,
+          send: async (sig) => {
+            const useAi = ai && aiCalls < 30 ? ai : null;
+            if (useAi) aiCalls++;
+            if (!st.image && (st.image_tries ?? 0) < 3) st.image = await resolveImage(st);
+            return sendStory(c.id, st, (await article(st, c.id + st.link + hourSeed, useAi)) + sig);
+          },
+        });
+      }
+      for (const f of myFacts) picks.push({ key: factKey(f), send: (sig) => sendFact(c.id, f, lang, sig) });
     }
     if (!picks.length) continue;
     const sig = await channelSig(c);
     try {
-      for (const st of picks) {
-        const useAi = ai && aiCalls < 30 ? ai : null;
-        if (useAi) aiCalls++;
-        if (!st.image && (st.image_tries ?? 0) < 3) st.image = await resolveImage(st);
-        await sendStory(c.id, st, (await article(st, c.id + st.link + hourSeed, useAi)) + sig);
-        posted.add(st.link);
+      for (const p of picks) {
+        await p.send(sig);
+        posted.add(p.key);
         sent++;
         await sleep(80);
       }
@@ -391,17 +463,18 @@ function mainKeyboard(app: string, username: string, admin = false) {
   if (app) rows.push([{ text: "⚙️ Sozlamalar", web_app: { url: app } }]);
   if (app && admin) rows.push([{ text: "🛠 Admin panel", web_app: { url: app + "#admin" } }]);
   if (username) rows.push([{ text: "➕ Kanalga qo'shish", url: `https://t.me/${username}?startchannel&admin=post_messages` }]);
-  rows.push([{ text: "📰 Namuna", callback_data: "sample" }, { text: "❓ Yordam", callback_data: "help" }]);
+  rows.push([{ text: "📰 Namuna", callback_data: "sample" }, { text: "💡 Fakt", callback_data: "fact" }, { text: "❓ Yordam", callback_data: "help" }]);
   return { inline_keyboard: rows };
 }
 const START_TEXT =
-  "🗞 <b>Assalomu alaykum!</b>\n\nMen kanalingizga O'zbekiston va dunyo yangiliklarini maqola ko'rinishida avtomatik yuboraman.\n\n" +
+  "🗞 <b>Assalomu alaykum!</b>\n\nMen kanalingizga O'zbekiston va dunyo yangiliklarini hamda dunyodagi qiziqarli faktlarni rasmi bilan avtomatik yuboraman.\n\n" +
   "1️⃣ «Kanalga qo'shish» tugmasini bosing va meni admin qiling.\n2️⃣ «Sozlamalar»da tilni va necha soatda post chiqishini tanlang.\n3️⃣ Tamom! Qolganini men qilaman.\n\nℹ️ Bot bepul. Yangiliklar orasida ba'zan «📢 Reklama» belgili e'lonlar chiqadi.";
 const HELP_TEXT =
   "❓ <b>Yordam</b>\n\n• Meni kanalingizga admin qilib qo'shing (faqat «Post yuborish» huquqi kerak).\n" +
   "• «Sozlamalar»da: til (O'zbekcha, English, Русский), har necha soatda post, bir vaqtda nechta maqola, vaqtincha to'xtatish.\n" +
   "• Har bir kanal o'z sozlamalariga ega, va har kanalga yangiliklar boshqacha tartibda va uslubda chiqadi.\n" +
   "• Har bir maqola ostida manba havolasi bo'ladi.\n" +
+  "• 💡 Qiziqarli faktlar Vikipediyadan olinadi va yangiliklar bilan navbatma-navbat chiqadi.\n" +
   "• Bot bepul: taxminan har 10 ta yangilikka 1 ta «📢 Reklama» belgili e'lon chiqadi. Bu xizmat sharti.";
 
 function userLang(code?: string) {
@@ -418,6 +491,12 @@ async function sendSample(chatId: number, lang: string, sig = "") {
   const st = from[hash(String(Date.now())) % from.length];
   await send(chatId, "👇 Kanalingizda shunday ko'rinadi (bu faqat sizga yuborildi):");
   await sendStory(chatId, st, (await article(st, String(chatId) + st.link + Date.now(), await aiConfig())) + sig);
+}
+
+async function sendFactSample(chatId: number, lang: string, sig = "") {
+  const list = await readyFacts(30);
+  if (!list.length) return send(chatId, "Hozircha tayyor fakt yo'q, birozdan keyin urinib ko'ring.");
+  return sendFact(chatId, list[Math.floor(Math.random() * list.length)], lang, sig);
 }
 
 async function handleUpdate(u: Record<string, any>) {
@@ -445,6 +524,7 @@ async function handleUpdate(u: Record<string, any>) {
     await touchUser(cb.from);
     await tg("answerCallbackQuery", { callback_query_id: cb.id }).catch(() => {});
     if (cb.data === "sample") await sendSample(cb.from.id, userLang(cb.from.language_code));
+    if (cb.data === "fact") await sendFactSample(cb.from.id, userLang(cb.from.language_code));
     if (cb.data === "help") await send(cb.from.id, HELP_TEXT, { reply_markup: mainKeyboard(app, username, await isAdmin(cb.from.id)) });
     return;
   }
@@ -467,8 +547,13 @@ Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
   const action = new URL(req.url).pathname.split("/").filter(Boolean).pop() || "";
   try {
-    if (action === "collect" || action === "post") {
+    if (action === "collect" || action === "post" || action === "facts" || action === "fact_sample") {
       if (!(await cronOk(req))) return json({ error: "forbidden" }, 403);
+      if (action === "facts") return json(await makeFacts());
+      if (action === "fact_sample") {
+        for (const a of await sql`select user_id from newsbot.admins`) await sendFactSample(Number(a.user_id), "uz");
+        return json({ ok: true });
+      }
       return json(action === "collect" ? await collect() : await postDue());
     }
 
@@ -577,7 +662,9 @@ Deno.serve(async (req) => {
     }
     if (action === "preview") {
       const s = cleanSettings({}, channel.settings);
-      await sendSample(user.id, s.langs[0], await channelSig(channel));
+      const sig = await channelSig(channel);
+      if (s.content !== "facts") await sendSample(user.id, s.langs[0], sig);
+      if (s.content !== "news") await sendFactSample(user.id, s.langs[0], sig);
       return json({ sent: 1 });
     }
     return json({ error: "unknown action" }, 404);
