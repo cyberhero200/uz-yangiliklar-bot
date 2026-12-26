@@ -1,6 +1,7 @@
 import postgres from "npm:postgres@3.4.5";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { FEEDS, fetchAll } from "./feeds.ts";
+import { findImage, visibleLength } from "./images.ts";
 import { type Story, geminiArticle, hash, templateArticle } from "./writer.ts";
 
 const sql = postgres(Deno.env.get("SUPABASE_DB_URL")!, { prepare: false, max: 3, idle_timeout: 20 });
@@ -52,15 +53,14 @@ class TgError extends Error {
     super(msg);
   }
 }
-async function tg(method: string, body: Record<string, unknown> = {}, t?: string) {
+async function tg(method: string, body: Record<string, unknown> | FormData = {}, t?: string, timeoutMs = 10000) {
   const tk = t || (await token());
   if (!tk) throw new TgError("Bot tokeni hali saqlanmagan", 0);
   for (let attempt = 0; attempt < 3; attempt++) {
     const res = await fetch(`https://api.telegram.org/bot${tk}/${method}`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(10000),
+      ...(body instanceof FormData ? { body } : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     const data = await res.json().catch(() => ({}));
     if (data.ok) return data.result;
@@ -216,9 +216,89 @@ async function aiConfig() {
 const send = (chatId: string | number, text: string, extra: Record<string, unknown> = {}) =>
   tg("sendMessage", { chat_id: chatId, text, parse_mode: "HTML", link_preview_options: { is_disabled: true }, ...extra });
 
+// Sends a story with its picture attached. If Telegram refuses the picture, the news still goes out.
+async function sendStory(chatId: string | number, st: Story, text: string) {
+  const image = st.image;
+  if (!image) return send(chatId, text);
+  // Telegram allows 1024 characters under a photo. A longer text gets the picture as a large preview above it.
+  if (visibleLength(text) > 1024) {
+    return send(chatId, text, { link_preview_options: { url: image, prefer_large_media: true, show_above_text: true } });
+  }
+  const refused = (e: unknown) => {
+    // Only a 400 means the message was not accepted. Any other error must not lead to a second send.
+    if (!(e instanceof TgError) || e.code !== 400) throw e;
+    console.error("photo refused", image, e.message);
+  };
+  try {
+    const sent = await tg("sendPhoto", { chat_id: chatId, photo: image, caption: text, parse_mode: "HTML" }, undefined, 30000);
+    console.log("photo sent", image);
+    return sent;
+  } catch (e) {
+    refused(e);
+  }
+  // Telegram could not load the address itself, so download the picture and upload it.
+  const file = await downloadImage(image);
+  if (file) {
+    const form = new FormData();
+    form.set("chat_id", String(chatId));
+    form.set("caption", text);
+    form.set("parse_mode", "HTML");
+    form.set("photo", file, "photo.jpg");
+    try {
+      const sent = await tg("sendPhoto", form, undefined, 30000);
+      console.log("photo uploaded", image);
+      return sent;
+    } catch (e) {
+      refused(e);
+    }
+  }
+  return send(chatId, text);
+}
+async function downloadImage(url: string): Promise<Blob | null> {
+  try {
+    const res = await fetch(url, { headers: { "user-agent": "Mozilla/5.0 (compatible; news-bot/1.0)" }, signal: AbortSignal.timeout(10000) });
+    const ok = res.ok && /^image\//.test(res.headers.get("content-type") || "") && Number(res.headers.get("content-length") || 0) < 10_000_000;
+    if (!ok) {
+      await res.body?.cancel();
+      return null;
+    }
+    const blob = await res.blob();
+    return blob.size < 10_000_000 ? blob : null;
+  } catch {
+    return null;
+  }
+}
+
+// Looks up the article's own picture and stores it. A page that fails to load is tried up to 3 times.
+async function resolveImage(st: { link: string }): Promise<string> {
+  try {
+    const found = await findImage(st.link);
+    await sql`update newsbot.pool set image_url = coalesce(${found || null}, image_url), image_tries = 3 where link = ${st.link}`;
+    return found;
+  } catch (e) {
+    await sql`update newsbot.pool set image_tries = image_tries + 1 where link = ${st.link}`;
+    console.error("image lookup failed", st.link, (e as Error).message);
+    return "";
+  }
+}
+async function fillImages(limit = 40) {
+  const todo = await sql`select link from newsbot.pool
+    where image_tries < 3 and coalesce(published_at, fetched_at) > now() - interval '36 hours'
+    order by coalesce(published_at, fetched_at) desc limit ${limit}`;
+  let found = 0;
+  const worker = async () => {
+    for (let row = todo.shift(); row; row = todo.shift()) if (await resolveImage(row as { link: string })) found++;
+  };
+  const checked = todo.length;
+  await Promise.all(Array.from({ length: 6 }, worker));
+  return { checked, found };
+}
+
 async function freshStories(lang: string, limit = 60): Promise<Story[]> {
-  return await sql`select title, link, coalesce(summary, '') as summary, source, lang, coalesce(kind, 'society') as kind
-                   from newsbot.pool
+  return await sql`select title, link, coalesce(summary, '') as summary, source, lang, coalesce(kind, 'society') as kind, image_tries,
+                          -- the same picture on 4 or more stories is a site logo, not the story's picture
+                          case when (select count(*) from newsbot.pool q where q.image_url = p.image_url) < 4 then image_url end as image
+                   from newsbot.pool p
                    where lang = ${lang} and coalesce(published_at, fetched_at) > now() - interval '36 hours'
                    order by coalesce(published_at, fetched_at) desc limit ${limit}` as unknown as Story[];
 }
@@ -228,14 +308,17 @@ async function collect() {
   const { items, errors, counts } = await fetchAll(FEEDS, 7000);
   let added = 0;
   for (const i of items) {
-    const r = await sql`insert into newsbot.pool (link, title, summary, source, lang, kind, published_at)
-      values (${i.link}, ${i.title.slice(0, 400)}, ${i.desc.slice(0, 1200)}, ${i.source}, ${i.lang}, ${i.kind},
+    const r = await sql`insert into newsbot.pool (link, title, summary, source, lang, kind, image_url, published_at)
+      values (${i.link}, ${i.title.slice(0, 400)}, ${i.desc.slice(0, 1200)}, ${i.source}, ${i.lang}, ${i.kind}, ${i.image || null},
               ${i.date ? new Date(Math.min(i.date, Date.now())) : null})
-      on conflict (link) do nothing returning 1`;
-    added += r.length;
+      on conflict (link) do update set image_url = excluded.image_url
+        where pool.image_url is null and excluded.image_url is not null
+      returning (xmax = 0) as fresh`;
+    if (r[0]?.fresh) added++;
   }
   await sql`delete from newsbot.pool where fetched_at < now() - interval '4 days'`;
-  const result = { at: new Date().toISOString(), seen: items.length, added, counts, errors };
+  const images = await fillImages();
+  const result = { at: new Date().toISOString(), seen: items.length, added, images, counts, errors };
   await kvSet("last_collect", result);
   return result;
 }
@@ -259,8 +342,9 @@ async function postDue() {
     for (const lang of s.langs) {
       pools[lang] ??= await freshStories(lang);
       // Each channel sorts the pool its own way, so channels rarely get the same story at the same time.
-      const mine = pools[lang]
-        .filter((st) => !posted.has(st.link))
+      const unseen = pools[lang].filter((st) => !posted.has(st.link));
+      const withImage = unseen.filter((st) => st.image);
+      const mine = (withImage.length >= s.storiesPerPost ? withImage : unseen)
         .map((st, idx) => ({ st, score: idx * 1000 + (hash(c.id + st.link + hourSeed) % 4000) }))
         .sort((a, b) => a.score - b.score)
         .slice(0, s.storiesPerPost)
@@ -273,7 +357,8 @@ async function postDue() {
       for (const st of picks) {
         const useAi = ai && aiCalls < 30 ? ai : null;
         if (useAi) aiCalls++;
-        await send(c.id, (await article(st, c.id + st.link + hourSeed, useAi)) + sig);
+        if (!st.image && (st.image_tries ?? 0) < 3) st.image = await resolveImage(st);
+        await sendStory(c.id, st, (await article(st, c.id + st.link + hourSeed, useAi)) + sig);
         posted.add(st.link);
         sent++;
         await sleep(80);
@@ -328,9 +413,11 @@ function userLang(code?: string) {
 async function sendSample(chatId: number, lang: string, sig = "") {
   const list = await freshStories(lang, 10);
   if (!list.length) return send(chatId, "Hozircha yangi xabar yo'q, birozdan keyin urinib ko'ring.");
-  const st = list[hash(String(Date.now())) % list.length];
+  const withImage = list.filter((x) => x.image);
+  const from = withImage.length ? withImage : list;
+  const st = from[hash(String(Date.now())) % from.length];
   await send(chatId, "👇 Kanalingizda shunday ko'rinadi (bu faqat sizga yuborildi):");
-  await send(chatId, (await article(st, String(chatId) + st.link + Date.now(), await aiConfig())) + sig);
+  await sendStory(chatId, st, (await article(st, String(chatId) + st.link + Date.now(), await aiConfig())) + sig);
 }
 
 async function handleUpdate(u: Record<string, any>) {

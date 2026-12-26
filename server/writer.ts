@@ -1,7 +1,7 @@
 // Writes one news story as a short formal article for Telegram (HTML parse mode).
 // Templates come first. Gemini, if a key was saved, can rewrite the text; any error falls back to templates.
 
-export type Story = { title: string; link: string; summary: string; source: string; lang: string; kind: string };
+export type Story = { title: string; link: string; summary: string; source: string; lang: string; kind: string; image?: string | null; image_tries?: number };
 
 const esc = (s = "") => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 

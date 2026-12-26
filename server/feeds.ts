@@ -38,8 +38,23 @@ function tag(block: string, name: string): string {
   return m ? m[1] : "";
 }
 
+// Picture given in the feed item itself: the widest media tag, an image enclosure, or the first <img> in the text.
+export function feedImage(block: string): string {
+  let best = "";
+  let bestWidth = -1;
+  for (const el of block.match(/<(?:media:content|media:thumbnail|enclosure)\s[^>]*>/gi) || []) {
+    const url = el.match(/\surl=["']([^"']+)["']/i)?.[1];
+    const type = el.match(/\s(?:type|medium)=["']([^"']+)["']/i)?.[1] || "image";
+    const width = Number(el.match(/\swidth=["'](\d+)["']/i)?.[1] || 0);
+    if (url && /^image/i.test(type) && width > bestWidth) { best = url; bestWidth = width; }
+  }
+  if (!best) best = decode(block).match(/<img\s[^>]*?src=["']([^"']+)["']/i)?.[1] || "";
+  best = decode(best).trim().replace(/^http:/, "https:");
+  return /^https:\/\/\S+$/.test(best) ? best : "";
+}
+
 // Small RSS 2.0 + Atom parser, no dependencies.
-export type Item = { title: string; link: string; desc: string; date: number | null; source: string; lang: string; kind: string };
+export type Item = { title: string; link: string; desc: string; date: number | null; source: string; lang: string; kind: string; image: string };
 export function parseFeed(xml: string, feed: Feed): Item[] {
   const items: Item[] = [];
   const blocks = xml.match(/<item[\s>][\s\S]*?<\/item>/gi) || xml.match(/<entry[\s>][\s\S]*?<\/entry>/gi) || [];
@@ -54,7 +69,7 @@ export function parseFeed(xml: string, feed: Feed): Item[] {
     const dateStr = stripTags(tag(b, "pubDate") || tag(b, "published") || tag(b, "updated") || tag(b, "dc:date"));
     const date = dateStr ? Date.parse(dateStr) : NaN;
     if (title && /^https?:\/\//.test(link)) {
-      items.push({ title, link, desc, date: Number.isFinite(date) ? date : null, source: feed.name, lang: feed.lang, kind: feed.kind });
+      items.push({ title, link, desc, date: Number.isFinite(date) ? date : null, source: feed.name, lang: feed.lang, kind: feed.kind, image: feedImage(b) });
     }
   }
   return items;
