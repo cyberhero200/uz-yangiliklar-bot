@@ -341,7 +341,7 @@ async function makeFacts(want = 2) {
       if (result.made >= want || Date.now() - started > 60000) break;
       result.tried++;
       const page = await loadPage(t.title);
-      const w = page && await writeFact(page, t.hook, ai);
+      const w = page && await writeFact(page, t.hook, ai.key);
       const note = !page ? "no free photo" : w!.problem;
       await sql`insert into newsbot.facts (title, origin, url, image_url, photo_author, photo_license, photo_page, texts, score, status, note)
         values (${t.title}, ${t.origin}, ${page?.url || null}, ${page?.image_url || null}, ${page?.photo_author || null}, ${page?.photo_license || null},

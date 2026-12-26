@@ -74,7 +74,7 @@ export function photoInfo(info: any): Pick<Fact, "image_url" | "photo_author" | 
   const license = stripTags(info.extmetadata?.LicenseShortName?.value);
   const isPublic = /^(public domain|cc0|pd\b|no restrictions)/i.test(license);
   if (!isPublic && !/^cc by/i.test(license)) return null;
-  const author = stripTags(info.extmetadata?.Artist?.value).slice(0, 80);
+  const author = stripTags(info.extmetadata?.Artist?.value).replace(/^(.+) \1$/, "$1").slice(0, 80);
   if (!author && !isPublic) return null;
   return {
     image_url: info.thumburl || info.url,
@@ -156,12 +156,9 @@ async function askGemini(text: string, model: string, key: string, timeoutMs: nu
 }
 
 // Throws when Gemini does not answer, so the topic can be tried again later.
-export async function writeFact(page: Page, hook: string, ai: { key: string; model: string }) {
-  // The first model writes better Uzbek. The bot's usual one steps in when the first is overloaded.
-  const text = await askGemini(prompt(page, hook), "gemini-3.6-flash", ai.key, 35000).catch((e) => {
-    console.error("fact model busy", (e as Error).message);
-    return askGemini(prompt(page, hook), ai.model, ai.key, 25000);
-  });
+// There is no fallback model: the lighter ones write dull or wrong Uzbek facts, and the ready stock covers a busy spell.
+export async function writeFact(page: Page, hook: string, key: string) {
+  const text = await askGemini(prompt(page, hook), "gemini-3.6-flash", key, 60000);
   const out = JSON.parse(text);
   const problem = checkTexts(out, `${page.title}\n${page.extract}\n${hook}`);
   return { problem, score: Number(out.score) || 0, texts: Object.fromEntries(LANGS.map((l) => [l, out[l]])) as Record<string, FactText> };
